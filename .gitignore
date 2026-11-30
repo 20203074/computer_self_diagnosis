@@ -3,13 +3,15 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# PyInstaller
+# Build artifacts & unverified binaries
 build/
 dist/
 *.spec
+*.exe
 
-# Logs and temp test reports
+# Logs, cache, and temp test reports
 *.log
+*.tmp
 test_report.txt
 test_report.html
 
