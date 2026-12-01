@@ -35,6 +35,7 @@ class AppController:
         self.current_analysis: Dict[str, Any] = load_analysis_cache() or {}
         self._busy_lock = threading.Lock()
         self._repair_busy = False
+        self._cancel_event = threading.Event()
 
         # 드롭다운 레이블 <-> 내부 부품 키 양방향 매핑
         self._hw_menu_items: List[Tuple[str, str]] = get_hardware_menu_items()
@@ -133,6 +134,7 @@ class AppController:
             return False
 
         title = ALLOWED_REPAIR_TASKS[task_id]["title"]
+        self._cancel_event.clear()
 
         def _worker():
             success = False
@@ -149,7 +151,12 @@ class AppController:
                     )
                 else:
                     log_callback("🛡️ 보안 모드: 메인 앱은 일반 권한을 유지하고, 지정된 수리 작업만 단발성 승격 워커로 실행합니다.")
-                    success = run_elevated_task_isolated(task_id, log_callback=log_callback)
+                    success = run_elevated_task_isolated(
+                        task_id,
+                        log_callback=log_callback,
+                        progress_callback=progress_callback,
+                        cancel_event=self._cancel_event,
+                    )
 
                 if progress_callback:
                     progress_callback(1.0 if success else 0.0, "✔ 작업 완료" if success else "⚠ 작업 중단 또는 실패")
@@ -168,6 +175,7 @@ class AppController:
         return True
 
     def cancel_repair(self) -> None:
+        self._cancel_event.set()
         self.repair_engine.cancel()
 
     def schedule_memory_diagnostic(self, log_callback: Callable[[str], None]) -> bool:

@@ -18,7 +18,10 @@ from core.hardware_advisor import get_hardware_advice, resolve_hardware_key
 from core.repair_engine import (
     ALLOWED_REPAIR_TASKS,
     build_elevated_worker_launch_spec,
+    filter_progress_spam,
+    format_progress_line,
     get_task_command_preview,
+    parse_progress_line,
 )
 from core.report_generator import ReportGenerator
 
@@ -112,6 +115,21 @@ class TestJsonDataAndSecurity(unittest.TestCase):
         self.assertIn("그래픽카드", label)
         self.assertEqual(guide["component_name"], get_hardware_advice("GPU")["component_name"])
         self.assertEqual(resolve_hardware_key("UNKNOWN_THING"), "PSU_OR_POWER")
+
+    def test_dism_progress_spam_filter_and_marker(self):
+        state = {}
+        self.assertIsNotNone(filter_progress_spam("[====== 62.6% ======]", state))
+        # 같은 5% 구간 중복 출력은 무시되어야 함
+        self.assertIsNone(filter_progress_spam("[====== 62.6% ======]", state))
+        self.assertIsNone(filter_progress_spam("[====== 63.8% ======]", state))
+        # 다음 5% 구간(65%)은 출력되어야 함
+        self.assertIn("65.0%", filter_progress_spam("[======= 65.0% ======]", state))
+
+        marker = format_progress_line(0.42, "3/6 DISM 점검 중")
+        parsed = parse_progress_line(marker)
+        self.assertIsNotNone(parsed)
+        self.assertAlmostEqual(parsed[0], 0.42, places=2)
+        self.assertEqual(parsed[1], "3/6 DISM 점검 중")
 
 
 if __name__ == "__main__":
