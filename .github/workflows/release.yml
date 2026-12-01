@@ -1,0 +1,89 @@
+name: CI & Release Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Syntax Check & Unit Tests
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Validate JSON data files
+        shell: pwsh
+        run: |
+          foreach ($f in Get-ChildItem data\*.json) {
+            $null = Get-Content $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
+            Write-Host "VALID JSON: $($f.Name)"
+          }
+
+      - name: Compile check
+        run: python -m compileall -q main.py core controller ui tests
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+  release:
+    name: Build & Publish Windows Release (.exe)
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          pip install -r requirements.txt
+          pip install pyinstaller
+
+      - name: Build standalone executable
+        run: |
+          pyinstaller --noconfirm --onefile --windowed `
+            --name PC_ShutDown_Doctor `
+            --add-data "data;data" `
+            --collect-all customtkinter `
+            main.py
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash -Path "dist\PC_ShutDown_Doctor.exe" -Algorithm SHA256).Hash.ToLower()
+          "$hash  PC_ShutDown_Doctor.exe" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding utf8 -NoNewline
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" `
+            "dist\PC_ShutDown_Doctor.exe" `
+            "dist\SHA256SUMS.txt" `
+            --title "PC 꺼짐 해결사 ${{ github.ref_name }}" `
+            --generate-notes
