@@ -68,3 +68,15 @@ python main.py --cli --export-txt shutdown_report.txt --export-html shutdown_rep
 # 단위 테스트 실행
 python -m unittest discover -s tests -v
 ```
+
+---
+
+## 📦 릴리스(.exe) 배포 및 무결성 검증
+
+- 빌드된 `.exe` 바이너리는 Git 브랜치에 직접 커밋하지 않습니다(`.gitignore`에서 `*.exe` 차단).
+- 버전 태그(예: `git tag v1.0.0 && git push origin v1.0.0`)를 푸시하면 [.github/workflows/release.yml](.github/workflows/release.yml)가 Windows 러너에서 테스트를 통과한 소스로 `PC_ShutDown_Doctor.exe`와 `SHA256SUMS.txt`를 자동 빌드해 **GitHub Releases**에 업로드합니다.
+- 다운로드한 실행 파일의 무결성은 아래 명령어로 검증할 수 있습니다:
+  ```powershell
+  Get-FileHash .\PC_ShutDown_Doctor.exe -Algorithm SHA256
+  ```
+
