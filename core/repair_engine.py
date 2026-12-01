@@ -4,14 +4,16 @@
 - 최소 권한의 원칙(Principle of Least Privilege):
   메인 GUI 프로세스 전체를 관리자 권한으로 재실행하지 않고,
   허용된 화이트리스트 수리 작업만 개별 승격 워커(--run-task)로 실행합니다.
-- shell=True 제거: 레지스트리는 winreg 표준 라이브러리로 직접 제어합니다.
-- 서비스 안전성: wuauserv/bits 중지 후 예외가 발생해도 finally에서 반드시 재시작합니다.
+- 속도 최적화: 통합 수리 시 DISM /CheckHealth(1~3초)로 손상 여부를 먼저 점검하고,
+  실제 손상이 감지된 경우에만 장시간 소요되는 /RestoreHealth를 실행합니다.
+- 안전한 취소(.cancel 플래그) 및 실시간 진행률 스트리밍(@@PROGRESS) 지원.
 """
 
 import ctypes
 import locale
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -27,6 +29,9 @@ except ImportError:  # pragma: no cover (non-Windows)
 
 from core.data_loader import get_base_dir
 
+PROGRESS_PREFIX = "@@PROGRESS:"
+_DISM_BAR_RE = re.compile(r"^\[[=\s]*(\d+(?:\.\d+)?)%[=\s]*\]$")
+
 
 # 화이트리스트 기반 허용 수리 작업 정의 (명령어 투명성 미리보기 포함)
 ALLOWED_REPAIR_TASKS: Dict[str, Dict[str, Any]] = {
@@ -36,7 +41,7 @@ ALLOWED_REPAIR_TASKS: Dict[str, Dict[str, Any]] = {
         "commands": [
             "Checkpoint-Computer (시스템 복원 지점 생성)",
             "HKLM\\...\\Power\\HiberbootEnabled = 0 (빠른 시작 비활성화)",
-            "dism.exe /Online /Cleanup-Image /RestoreHealth",
+            "dism.exe /Online /Cleanup-Image /CheckHealth (손상 감지 시 /RestoreHealth 자동 수행)",
             "sfc.exe /scannow",
             "chkdsk.exe <SystemDrive> /scan",
             "Windows Update 임시 다운로드 캐시 정리 (wuauserv/bits 재시작 포함)",
@@ -63,7 +68,7 @@ ALLOWED_REPAIR_TASKS: Dict[str, Dict[str, Any]] = {
         "commands": ["sfc.exe /scannow"],
     },
     "dism": {
-        "title": "DISM 저장소 복구",
+        "title": "DISM 저장소 정밀 복구",
         "requires_admin": True,
         "commands": ["dism.exe /Online /Cleanup-Image /RestoreHealth"],
     },
@@ -133,13 +138,65 @@ def build_elevated_worker_launch_spec(task_id: str, log_file: Path) -> Tuple[str
     return executable, params, base_dir
 
 
+def format_progress_line(ratio: float, status: str) -> str:
+    """워커 -> GUI 간 실시간 진행률 전달용 마커 문자열을 생성합니다."""
+    clamped = max(0.0, min(1.0, float(ratio)))
+    return f"{PROGRESS_PREFIX}{clamped:.3f}|{status}"
+
+
+def parse_progress_line(line: str) -> Optional[Tuple[float, str]]:
+    """진행률 마커 라인을 파싱합니다. 일반 로그 라인이면 None을 반환합니다."""
+    if not line.startswith(PROGRESS_PREFIX):
+        return None
+    payload = line[len(PROGRESS_PREFIX):]
+    if "|" not in payload:
+        return None
+    ratio_str, status = payload.split("|", 1)
+    try:
+        return float(ratio_str), status.strip()
+    except ValueError:
+        return None
+
+
+def filter_progress_spam(line: str, state: Dict[str, Any]) -> Optional[str]:
+    """
+    DISM/SFC 등의 \r 진행률 바 중복 출력을 5% 단위로 간소화해
+    UI 렌더링 부하와 로그 도배를 방지합니다.
+    """
+    cleaned = line.strip()
+    if not cleaned:
+        return None
+
+    m = _DISM_BAR_RE.match(cleaned)
+    if m:
+        pct = float(m.group(1))
+        bucket = int(pct // 5) * 5
+        if pct >= 100.0:
+            bucket = 100
+        if state.get("last_pct_bucket") == bucket:
+            return None
+        state["last_pct_bucket"] = bucket
+        return f"  ... 진행률 {pct:.1f}%"
+
+    if state.get("last_line") == cleaned:
+        return None
+    state["last_line"] = cleaned
+    return cleaned
+
+
 def run_elevated_task_isolated(
     task_id: str,
     log_callback: Optional[Callable[[str], None]] = None,
+    progress_callback: Optional[Callable[[float, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    idle_timeout_sec: int = 900,
+    max_total_sec: int = 3600,
 ) -> bool:
     """
     메인 프로세스 전체를 승격하지 않고, 화이트리스트에 등록된 단일 수리 작업만
-    별도 관리자 권한 워커 프로세스로 실행한 뒤 로그를 읽어와 임시 파일을 정리합니다.
+    별도 관리자 권한 워커 프로세스로 실행한 뒤 로그/진행률을 실시간 수신합니다.
+    - 활동 기반 타임아웃(무응답 15분 / 전체 최대 60분)으로 장시간 DISM/SFC 실행 시 조기 실패 방지
+    - cancel_event 설정 시 .cancel 플래그 파일을 생성해 워커가 안전하게 자체 중단하도록 지원
     """
     if task_id not in ALLOWED_REPAIR_TASKS:
         if log_callback:
@@ -150,6 +207,7 @@ def run_elevated_task_isolated(
     os.close(tmp_fd)
     log_path = Path(tmp_name)
     done_marker = log_path.with_suffix(".done")
+    cancel_marker = log_path.with_suffix(".cancel")
 
     try:
         executable, params, work_dir = build_elevated_worker_launch_spec(task_id, log_path)
@@ -166,30 +224,56 @@ def run_elevated_task_isolated(
                 log_callback("⚠ 관리자 권한 승격이 취소되었거나 실행에 실패했습니다.")
             return False
 
-        # 워커 로그 실시간 폴링 (최대 20분 대기)
         read_offset = 0
-        deadline = time.monotonic() + 1200
-        while time.monotonic() < deadline:
+        now = time.monotonic()
+        start_time = now
+        last_activity = now
+        cancel_sent = False
+
+        while True:
+            now = time.monotonic()
+
+            if cancel_event is not None and cancel_event.is_set() and not cancel_sent:
+                cancel_sent = True
+                try:
+                    cancel_marker.write_text("CANCEL", encoding="utf-8")
+                except OSError:
+                    pass
+                if log_callback:
+                    log_callback("⏹ 중단 신호를 수리 워커에 전달했습니다. 안전하게 정리 중...")
+
             if log_path.is_file():
                 with log_path.open("r", encoding="utf-8", errors="replace") as f:
                     f.seek(read_offset)
                     chunk = f.read()
                     if chunk:
                         read_offset = f.tell()
-                        if log_callback:
-                            for line in chunk.splitlines():
-                                if line.strip():
-                                    log_callback(line)
+                        last_activity = now
+                        for raw_line in chunk.splitlines():
+                            parsed = parse_progress_line(raw_line)
+                            if parsed is not None:
+                                if progress_callback:
+                                    progress_callback(parsed[0], parsed[1])
+                            elif raw_line.strip() and log_callback:
+                                log_callback(raw_line)
+
             if done_marker.is_file():
                 status_text = done_marker.read_text(encoding="utf-8", errors="replace").strip()
                 return status_text == "OK"
-            time.sleep(0.35)
 
-        if log_callback:
-            log_callback("⚠ 관리자 수리 워커 응답 시간이 초과되었습니다.")
-        return False
+            if (now - last_activity) > idle_timeout_sec:
+                if log_callback:
+                    log_callback("⚠ 수리 워커가 장시간(15분 이상) 응답이 없어 대기를 종료합니다.")
+                return False
+
+            if (now - start_time) > max_total_sec:
+                if log_callback:
+                    log_callback("⚠ 전체 최대 허용 시간(60분)을 초과해 대기를 종료합니다.")
+                return False
+
+            time.sleep(0.35)
     finally:
-        for p in (log_path, done_marker):
+        for p in (log_path, done_marker, cancel_marker):
             try:
                 if p.is_file():
                     p.unlink()
@@ -200,11 +284,20 @@ def run_elevated_task_isolated(
 class SoftwareRepairEngine:
     POWER_REG_PATH = r"SYSTEM\CurrentControlSet\Control\Session Manager\Power"
 
-    def __init__(self):
+    def __init__(self, cancel_file: Optional[Path] = None):
         self.is_running = False
         self._cancel_requested = False
+        self._cancel_file = cancel_file
         self._current_process: Optional[subprocess.Popen] = None
         self._lock = threading.Lock()
+
+    def is_cancel_requested(self) -> bool:
+        if self._cancel_requested:
+            return True
+        if self._cancel_file is not None and self._cancel_file.is_file():
+            self._cancel_requested = True
+            return True
+        return False
 
     def cancel(self):
         """실행 중인 수리 작업과 활성 서브프로세스를 즉시 중단합니다."""
@@ -235,7 +328,7 @@ class SoftwareRepairEngine:
         command_list: List[str],
         log_callback: Optional[Callable[[str], None]] = None,
     ) -> int:
-        """외부 명령어를 shell=False로 실행하며 표준 출력을 실시간 콜백으로 전달합니다."""
+        """외부 명령어를 shell=False로 실행하며 중복 진행률을 정리해 실시간 전달합니다."""
         if log_callback:
             log_callback(f"[실행 명령] {' '.join(command_list)}")
 
@@ -252,26 +345,44 @@ class SoftwareRepairEngine:
         with self._lock:
             self._current_process = process
 
+        # 취소 플래그 감시 스레드 (stdout.readline() 블로킹 중에도 즉시 중단 가능)
+        stop_watcher = threading.Event()
+
+        def _watch_cancel():
+            while not stop_watcher.is_set() and process.poll() is None:
+                if self.is_cancel_requested():
+                    try:
+                        process.terminate()
+                    except OSError:
+                        pass
+                    break
+                stop_watcher.wait(0.3)
+
+        watcher = threading.Thread(target=_watch_cancel, daemon=True)
+        watcher.start()
+
+        filter_state: Dict[str, Any] = {}
         try:
             assert process.stdout is not None
             while True:
-                if self._cancel_requested:
+                if self.is_cancel_requested():
                     if process.poll() is None:
                         process.terminate()
                     if log_callback:
-                        log_callback("[작업 중단] 사용자에 의해 작업이 취소되었습니다.")
+                        log_callback("[작업 중단] 사용자 요청에 의해 작업이 취소되었습니다.")
                     return -1
 
                 line = process.stdout.readline()
                 if not line and process.poll() is not None:
                     break
                 if line:
-                    cleaned = line.strip()
-                    if cleaned and log_callback:
-                        log_callback(cleaned)
+                    filtered = filter_progress_spam(line, filter_state)
+                    if filtered and log_callback:
+                        log_callback(filtered)
 
             return process.poll() or 0
         finally:
+            stop_watcher.set()
             with self._lock:
                 if self._current_process is process:
                     self._current_process = None
@@ -306,8 +417,7 @@ class SoftwareRepairEngine:
                     log_callback("✔ 시스템 복원 지점 생성이 완료되었습니다.")
                 return True
             if log_callback:
-                err = (res.stderr or res.stdout or "").strip()
-                log_callback(f"⚠ 복원 지점 생성 건너뜀 (최근 생성 이력 또는 시스템 보호 비활성화): {err}")
+                log_callback("⚠ 복원 지점 생성 건너뜀 (시스템 보호 기능이 꺼져 있거나 최근 24시간 내 이미 생성됨)")
             return False
         except Exception as e:
             if log_callback:
@@ -315,11 +425,11 @@ class SoftwareRepairEngine:
             return False
 
     def _set_fast_startup(self, enabled: bool, log_callback: Optional[Callable[[str], None]] = None) -> bool:
-        """winreg 표준 API로 HiberbootEnabled 레지스트리 값을 안전하게 변경합니다(shell=True 미사용)."""
+        """winreg 표준 API로 HiberbootEnabled 레지스트리 값을 안전하게 변경합니다."""
         action_label = "활성화" if enabled else "비활성화"
         if winreg is None:
             if log_callback:
-                log_callback(f"❌ Windows 레지스트리 API를 사용할 수 없는 환경입니다.")
+                log_callback("❌ Windows 레지스트리 API를 사용할 수 없는 환경입니다.")
             return False
         try:
             with winreg.OpenKey(
@@ -351,9 +461,45 @@ class SoftwareRepairEngine:
             log_callback("\n[원복] Windows '빠른 시작 켜기(Fast Startup)' 재활성화 중...")
         return self._set_fast_startup(True, log_callback)
 
+    def run_dism_smart_repair(self, log_callback: Optional[Callable[[str], None]] = None) -> bool:
+        """
+        통합 수리용 스마트 DISM 점검:
+        1) 먼저 1~3초 걸리는 /CheckHealth로 손상 플래그를 빠르게 확인합니다.
+        2) 손상이 없으면 장시간 걸리는 /RestoreHealth를 생략하고 즉시 통과합니다.
+        3) 손상이 감지된 경우에만 /RestoreHealth를 자동 실행합니다.
+        """
+        if log_callback:
+            log_callback("\n[3단계] Windows 구성 요소 저장소 빠른 상태 점검 (DISM /CheckHealth)...")
+
+        try:
+            res = subprocess.run(
+                ["dism.exe", "/Online", "/Cleanup-Image", "/CheckHealth"],
+                capture_output=True,
+                text=True,
+                encoding=self._preferred_encoding(),
+                errors="replace",
+                timeout=60,
+                startupinfo=self._hidden_startupinfo(),
+            )
+            output = (res.stdout or "") + "\n" + (res.stderr or "")
+            healthy_markers = (
+                "No component store corruption detected",
+                "구성 요소 저장소 손상이 검색되지 않았습니다",
+            )
+            if res.returncode == 0 and any(marker in output for marker in healthy_markers):
+                if log_callback:
+                    log_callback("✔ 구성 요소 저장소가 정상 상태입니다. (장시간 소요되는 /RestoreHealth 생략)")
+                return True
+        except Exception:
+            pass
+
+        if log_callback:
+            log_callback("⚠ 저장소 손상 가능성이 감지되어 정밀 복구(/RestoreHealth)를 실행합니다...")
+        return self.run_dism_repair(log_callback=log_callback)
+
     def run_dism_repair(self, log_callback: Optional[Callable[[str], None]] = None) -> bool:
         if log_callback:
-            log_callback("\n[3단계] Windows 구성 요소 저장소 정밀 복구 (DISM) 시작...")
+            log_callback("\n[DISM 정밀 복구] Windows 구성 요소 저장소 복구(/RestoreHealth) 시작 (네트워크 환경에 따라 5~15분 소요)...")
         code = self.run_command_stream(
             ["dism.exe", "/Online", "/Cleanup-Image", "/RestoreHealth"],
             log_callback=log_callback,
@@ -425,7 +571,6 @@ class SoftwareRepairEngine:
                 log_callback(f"⚠ 업데이트 캐시 정리 중 오류: {e}")
             return False
         finally:
-            # 서비스가 중지된 채 방치되지 않도록 무조건 재시작
             for svc in ("wuauserv", "bits"):
                 try:
                     subprocess.run(["net", "start", svc], capture_output=True, timeout=15, startupinfo=startupinfo)
@@ -491,12 +636,12 @@ class SoftwareRepairEngine:
     ) -> bool:
         steps = [
             (0.05, "1/6 복원 지점 생성 중...", self.create_restore_point, False),
-            (0.20, "2/6 빠른 시작 켜기 최적화 중...", self.disable_fast_startup, True),
-            (0.40, "3/6 Windows 시스템 저장소 복구 (DISM) 중...", self.run_dism_repair, True),
-            (0.70, "4/6 손상된 시스템 파일 복구 (SFC) 중...", self.run_sfc_repair, True),
-            (0.85, "5/6 디스크 파일 시스템 검사 (CHKDSK) 중...", self.run_chkdsk_scan, True),
-            (0.95, "6/6 손상된 캐시 정리 중...", self.clean_update_cache, False),
-            (0.98, "6/6 네트워크 스택 초기화 중...", self.reset_network_winsock, False),
+            (0.18, "2/6 빠른 시작 켜기 최적화 중...", self.disable_fast_startup, True),
+            (0.32, "3/6 Windows 저장소 상태 점검 (DISM) 중...", self.run_dism_smart_repair, True),
+            (0.60, "4/6 손상된 시스템 파일 복구 (SFC) 중...", self.run_sfc_repair, True),
+            (0.82, "5/6 디스크 파일 시스템 검사 (CHKDSK) 중...", self.run_chkdsk_scan, True),
+            (0.92, "6/6 손상된 캐시 정리 중...", self.clean_update_cache, False),
+            (0.97, "6/6 네트워크 스택 초기화 중...", self.reset_network_winsock, False),
         ]
 
         if log_callback:
@@ -506,7 +651,7 @@ class SoftwareRepairEngine:
 
         critical_failures = 0
         for ratio, label, fn, is_critical in steps:
-            if self._cancel_requested:
+            if self.is_cancel_requested():
                 if log_callback:
                     log_callback("⚠ 수리 작업이 사용자 요청으로 중단되었습니다.")
                 return False
@@ -529,26 +674,3 @@ class SoftwareRepairEngine:
             log_callback("=" * 60)
 
         return critical_failures == 0
-
-    def run_full_repair(
-        self,
-        log_callback: Optional[Callable[[str], None]] = None,
-        progress_callback: Optional[Callable[[float, str], None]] = None,
-        done_callback: Optional[Callable[[bool], None]] = None,
-    ):
-        """원클릭 올인원 수리를 별도 스레드에서 순차 실행합니다."""
-        def _worker():
-            self.is_running = True
-            self._cancel_requested = False
-            success = False
-            try:
-                success = self._run_full_repair_steps(log_callback, progress_callback)
-            except Exception as e:
-                if log_callback:
-                    log_callback(f"\n❌ 수리 중 예외 오류 발생: {e}")
-            finally:
-                self.is_running = False
-                if done_callback:
-                    done_callback(success)
-
-        threading.Thread(target=_worker, daemon=True).start()

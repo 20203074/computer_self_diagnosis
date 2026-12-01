@@ -14,7 +14,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.analyzer import SystemShutdownAnalyzer
 from core.hardware_advisor import get_hardware_advice
-from core.repair_engine import ALLOWED_REPAIR_TASKS, SoftwareRepairEngine, is_admin
+from core.repair_engine import (
+    ALLOWED_REPAIR_TASKS,
+    SoftwareRepairEngine,
+    format_progress_line,
+    is_admin,
+)
 from core.report_generator import ReportGenerator
 
 
@@ -76,6 +81,7 @@ def run_isolated_task_worker(task_id: str, log_file: Optional[str]) -> int:
 
     log_path = Path(log_file) if log_file else None
     done_marker = log_path.with_suffix(".done") if log_path else None
+    cancel_marker = log_path.with_suffix(".cancel") if log_path else None
 
     def _log(msg: str):
         if log_path:
@@ -84,16 +90,22 @@ def run_isolated_task_worker(task_id: str, log_file: Optional[str]) -> int:
         else:
             print(msg, flush=True)
 
+    def _progress(ratio: float, status: str):
+        if log_path:
+            _log(format_progress_line(ratio, status))
+        else:
+            print(f"[{int(ratio * 100)}%] {status}", flush=True)
+
     if not is_admin():
         _log("❌ 관리자 권한이 없어 수리 작업을 수행할 수 없습니다.")
         if done_marker:
             done_marker.write_text("FAIL", encoding="utf-8")
         return 1
 
-    engine = SoftwareRepairEngine()
+    engine = SoftwareRepairEngine(cancel_file=cancel_marker)
     ok = False
     try:
-        ok = engine.execute_task_sync(task_id, log_callback=_log)
+        ok = engine.execute_task_sync(task_id, log_callback=_log, progress_callback=_progress)
     except Exception as e:
         _log(f"❌ 수리 작업 중 오류 발생: {e}")
     finally:
