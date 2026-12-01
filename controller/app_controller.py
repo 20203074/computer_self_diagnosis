@@ -26,12 +26,14 @@ from core.repair_engine import (
     run_elevated_task_isolated,
 )
 from core.report_generator import ReportGenerator
+from history.store import HistoryStore
 
 
 class AppController:
-    def __init__(self):
+    def __init__(self, history_dir: Optional[Path] = None):
         self.analyzer = SystemShutdownAnalyzer()
         self.repair_engine = SoftwareRepairEngine()
+        self.history_store = HistoryStore(history_dir=history_dir)
         self.current_analysis: Dict[str, Any] = load_analysis_cache() or {}
         self._busy_lock = threading.Lock()
         self._repair_busy = False
@@ -69,14 +71,24 @@ class AppController:
         return self.current_analysis if self.current_analysis else None
 
     def run_diagnosis_async(self, on_complete: Callable[[Dict[str, Any]], None]) -> None:
-        """백그라운드 스레드에서 시스템 로그를 수집·분석하고 캐시를 갱신합니다."""
+        """백그라운드 스레드에서 시스템 로그를 수집·분석하고 캐시 및 이력 JSON을 갱신합니다."""
         def _worker():
             data = self.analyzer.analyze(force_refresh=True)
             self.current_analysis = data
             save_analysis_cache(data)
+            self.history_store.record_analysis(data)
             on_complete(data)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def get_history_infographic(self, days: int = 14) -> Dict[str, Any]:
+        return self.history_store.build_infographic_summary(days=days)
+
+    def clear_history(self) -> None:
+        self.history_store.clear()
+
+    def get_history_storage_path(self) -> str:
+        return str(self.history_store.storage_path)
 
     # ------------------------------------------------------------------
     # 하드웨어 가이드 매핑 (드롭다운-본문 일관성 보장)

@@ -75,9 +75,12 @@ computer_self_diagnosis/
 │   └── report_generator.py  # XSS 안전 HTML/TXT 보고서 생성기
 ├── controller/
 │   ├── theme.py             # UI/UX 디자인 토큰 (색상, 폰트, 탭, 배지)
-│   └── app_controller.py    # 상태·동시성 락·권한 분리·보고서 컨트롤러
+│   └── app_controller.py    # 상태·동시성 락·이력 연동·권한 분리 컨트롤러
+├── history/
+│   └── store.py             # 로컬 이력 JSON 캡슐화 및 날짜/시간대 인포그래픽 집계
 ├── ui/
-│   └── app.py               # CustomTkinter 다크 테마 GUI View
+│   ├── app.py               # CustomTkinter 메인 셸 윈도우
+│   └── tabs/                # 탭별 UI 모듈 (진단/수리/하드웨어/이력 대시보드/보고서)
 ├── tests/
 │   └── test_core.py         # 핵심 로직·보안·JSON 단위 테스트
 ├── main.py                  # 통합 진입점 (GUI / CLI / --run-task 워커)

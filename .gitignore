@@ -9,9 +9,14 @@ dist/
 *.spec
 *.exe
 
-# Logs, cache, and temp test reports
+# Logs, local history JSON, cache, and temp test reports
 *.log
 *.tmp
+*.history.json
+diagnosis_history.json
+last_analysis_cache.json
+local_history/
+history_data/
 test_report.txt
 test_report.html
 
