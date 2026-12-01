@@ -32,6 +32,27 @@ class ReportGenerator:
         ]
 
         stats = analysis.get("statistics", {})
+        sys_info = analysis.get("system_info", {})
+        if sys_info:
+            gpus = sys_info.get("GPUs") or []
+            if isinstance(gpus, dict):
+                gpus = [gpus]
+            gpu_str = ", ".join(
+                f"{g.get('Name', '')} (Drv {g.get('DriverVersion', '-')})" for g in gpus
+            ) or "확인 불가"
+            ram_gb = sys_info.get("RAM_GB")
+            uptime = sys_info.get("UptimeHours")
+            lines.extend([
+                "[0. 시스템 하드웨어 및 OS 사양]",
+                f" - OS: {sys_info.get('OS', '확인 불가')}",
+                f" - CPU: {sys_info.get('CPU', '확인 불가')}",
+                f" - GPU: {gpu_str}",
+                f" - RAM: {f'{ram_gb} GB' if ram_gb is not None else '확인 불가'}",
+                f" - 메인보드: {sys_info.get('Mainboard', '확인 불가')}",
+                f" - 부팅 후 경과 시간(Uptime): {f'{uptime} 시간' if uptime is not None else '확인 불가'}",
+                "",
+            ])
+
         lines.extend([
             "[1. 최근 종료/크래시 통계]",
             f" - 최근 24시간 이내 예기치 못한 종료: {stats.get('crashes_24h', 0)} 회",
@@ -135,6 +156,29 @@ class ReportGenerator:
         specs_html = "".join(f"<li>{_esc(item)}</li>" for item in hw_info.get("purchase_guide", {}).get("specs", []))
         why_html = _esc(hw_info.get("why_it_happened", "")).replace("\n", "<br>")
 
+        sys_info = analysis.get("system_info", {})
+        sys_info_html = ""
+        if sys_info:
+            gpus = sys_info.get("GPUs") or []
+            if isinstance(gpus, dict):
+                gpus = [gpus]
+            gpu_str = ", ".join(
+                f"{g.get('Name', '')} (Drv {g.get('DriverVersion', '-')})" for g in gpus
+            ) or "확인 불가"
+            ram_val = f"{sys_info.get('RAM_GB')} GB" if sys_info.get("RAM_GB") is not None else "확인 불가"
+            up_val = f"{sys_info.get('UptimeHours')} 시간" if sys_info.get("UptimeHours") is not None else "확인 불가"
+            sys_info_html = f"""
+        <div class="card">
+            <h3 style="margin-top:0; color:#38bdf8;">💻 시스템 사양 요약</h3>
+            <ul>
+                <li><strong>OS:</strong> {_esc(sys_info.get('OS', '확인 불가'))}</li>
+                <li><strong>CPU:</strong> {_esc(sys_info.get('CPU', '확인 불가'))}</li>
+                <li><strong>GPU:</strong> {_esc(gpu_str)}</li>
+                <li><strong>RAM:</strong> {_esc(ram_val)} | <strong>메인보드:</strong> {_esc(sys_info.get('Mainboard', '확인 불가'))}</li>
+                <li><strong>부팅 후 경과 시간:</strong> {_esc(up_val)}</li>
+            </ul>
+        </div>"""
+
         return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -187,6 +231,7 @@ class ReportGenerator:
             <h3 style="margin-top:0; color:#38bdf8;">🔍 주요 감지 근거</h3>
             <ul>{ev_html}</ul>
         </div>
+        {sys_info_html}
 
         <div class="card">
             <h3 style="margin-top:0; color:#f87171;">🛠 하드웨어 부품 점검 및 교체 안내</h3>

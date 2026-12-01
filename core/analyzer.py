@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
 """
 시스템 꺼짐 원인 정밀 진단 분석 엔진 (Diagnostic Analyzer)
-- Windows 이벤트 로그(Kernel-Power 41, 6008, WER 1001, WHEA, Thermal Shutdown) 수집
-- 시간 윈도우 기반 정확한 드라이버 매칭 및 점수 기반 의심 부품 우선순위 산정
+- Windows 이벤트 로그(Kernel-Power 41, Event 6008, WER 1001, WHEA, Thermal Shutdown 86/125) 수집
+- 시스템 하드웨어 사양(OS/빌드/업타임, CPU, GPU+드라이버 버전, RAM, 메인보드) 자동 수집
+- 시간 윈도우(±60초) 기반 드라이버 매칭 + 미니덤프(.dmp) 경량 드라이버 보조 스캔
+- 점수 기반 의심 부품 우선순위 산정
 """
 
 from collections import defaultdict
 from datetime import datetime
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.data_loader import load_bugcheck_database, load_known_drivers
 
@@ -22,7 +25,7 @@ class SystemShutdownAnalyzer:
         self.last_analysis: Optional[Dict[str, Any]] = None
 
     def collect_system_logs(self) -> Dict[str, Any]:
-        """PowerShell(읽기 전용)을 통해 Windows 이벤트 로그 및 시스템 진단 정보를 수집합니다."""
+        """PowerShell(읽기 전용)을 통해 Windows 이벤트 로그 및 시스템 사양/진단 정보를 수집합니다."""
         system_root = os.environ.get("SystemRoot", r"C:\Windows")
         minidump_dir = os.path.join(system_root, "Minidump").replace("'", "''")
 
@@ -40,6 +43,7 @@ $result = @{{
     Disks = @()
     FastStartup = $null
     Minidumps = @()
+    SystemInfo = @{{}}
 }}
 
 # 1. Kernel-Power (Event ID 41)
@@ -132,11 +136,43 @@ if (Test-Path '{minidump_dir}') {{
         $result.Minidumps = @($dumps | ForEach-Object {{
             @{{
                 Name = $_.Name
+                FullName = $_.FullName
                 LastWriteTime = $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss')
                 SizeKB = [math]::Round($_.Length / 1KB, 1)
             }}
         }})
     }}
+}}
+
+# 9. 기본 시스템 하드웨어 및 OS 사양
+$osObj = Get-CimInstance Win32_OperatingSystem
+$cpuObj = Get-CimInstance Win32_Processor | Select-Object -First 1
+$gpuObjs = Get-CimInstance Win32_VideoController
+$csObj = Get-CimInstance Win32_ComputerSystem
+$boardObj = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+
+$uptimeHours = $null
+if ($osObj -and $osObj.LastBootUpTime) {{
+    $uptimeHours = [math]::Round(((Get-Date) - $osObj.LastBootUpTime).TotalHours, 1)
+}}
+
+$gpuList = @()
+if ($gpuObjs) {{
+    $gpuList = @($gpuObjs | ForEach-Object {{
+        @{{
+            Name = $_.Name
+            DriverVersion = $_.DriverVersion
+        }}
+    }})
+}}
+
+$result.SystemInfo = @{{
+    OS = if ($osObj) {{ "$($osObj.Caption) (Build $($osObj.BuildNumber))" }} else {{ "확인 불가" }}
+    UptimeHours = $uptimeHours
+    CPU = if ($cpuObj) {{ $cpuObj.Name.Trim() }} else {{ "확인 불가" }}
+    RAM_GB = if ($csObj -and $csObj.TotalPhysicalMemory) {{ [math]::Round($csObj.TotalPhysicalMemory / 1GB, 1) }} else {{ $null }}
+    Mainboard = if ($boardObj) {{ "$($boardObj.Manufacturer) $($boardObj.Product)".Trim() }} else {{ "확인 불가" }}
+    GPUs = $gpuList
 }}
 
 $result | ConvertTo-Json -Depth 5 -Compress
@@ -154,7 +190,7 @@ $result | ConvertTo-Json -Depth 5 -Compress
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=25,
+                timeout=30,
                 startupinfo=startupinfo,
             )
             raw = res.stdout.strip()
@@ -173,12 +209,48 @@ $result | ConvertTo-Json -Depth 5 -Compress
         return []
 
     @staticmethod
+    def inspect_minidump_for_driver(
+        dmp_path: str,
+        known_drivers: Dict[str, Dict[str, Any]],
+        max_bytes: int = 2 * 1024 * 1024,
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
+        """
+        미니덤프(.dmp) 파일 헤더(PAGEDUMP/PAGEDU64)를 검증하고
+        최대 2MB 범위에서 알려진 충돌 드라이버 모듈명을 경량 스캔합니다.
+        """
+        if not dmp_path:
+            return None, None
+        path = Path(dmp_path)
+        if not path.is_file():
+            return None, None
+        try:
+            with path.open("rb") as f:
+                blob = f.read(max_bytes)
+        except OSError:
+            return None, None
+
+        if len(blob) < 8 or not (blob.startswith(b"PAGEDUMP") or blob.startswith(b"PAGEDU64")):
+            return None, None
+
+        lower_ascii = blob.lower()
+        for drv_name, drv_info in known_drivers.items():
+            # ntoskrnl.exe는 거의 모든 덤프에 공통 포함되므로 마지막 후보로만 취급
+            if drv_name == "ntoskrnl.exe":
+                continue
+            if drv_name.encode("ascii", errors="ignore") in lower_ascii:
+                return drv_name, drv_info
+            if drv_name.encode("utf-16le", errors="ignore") in blob.lower():
+                return drv_name, drv_info
+
+        return None, None
+
+    @staticmethod
     def _extract_driver_for_event(
         event_time_str: str,
         bugcheck_list: List[Dict[str, Any]],
         known_drivers: Dict[str, Dict[str, Any]],
         window_seconds: int = 60,
-    ) -> tuple:
+    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
         """
         Kernel-Power 이벤트와 시간대(기본 ±60초)가 일치하는 WER 이벤트에서만
         원인 드라이버를 추출합니다. (과거 무관한 크래시 드라이버가 섞이는 오진 방지)
@@ -204,7 +276,6 @@ $result | ConvertTo-Json -Depth 5 -Compress
             if abs((event_dt - bc_dt).total_seconds()) > window_seconds:
                 continue
 
-            # 알려진 드라이버 우선 탐색 후 일반 .sys/.dll/.exe 추출
             candidates = re.findall(r"([a-zA-Z0-9_\-]+\.(?:sys|exe|dll))", bc_msg, re.IGNORECASE)
             lowered = [c.lower() for c in candidates]
             for cand in lowered:
@@ -225,11 +296,13 @@ $result | ConvertTo-Json -Depth 5 -Compress
         known_drivers = load_known_drivers()
 
         kp_list = self._ensure_list(self.raw_data.get("KernelPower"))
+        unexp_list = self._ensure_list(self.raw_data.get("UnexpectedShutdowns"))
         bugcheck_list = self._ensure_list(self.raw_data.get("BugChecks"))
         whea_list = self._ensure_list(self.raw_data.get("WheaErrors"))
         thermal_list = self._ensure_list(self.raw_data.get("ThermalEvents"))
         disks = self._ensure_list(self.raw_data.get("Disks"))
         minidumps = self._ensure_list(self.raw_data.get("Minidumps"))
+        system_info = self.raw_data.get("SystemInfo") if isinstance(self.raw_data.get("SystemInfo"), dict) else {}
         fast_startup_enabled = self.raw_data.get("FastStartup", 0) == 1
 
         now = datetime.now()
@@ -283,6 +356,17 @@ $result | ConvertTo-Json -Depth 5 -Compress
 
         latest_event = events_timeline[0] if events_timeline else None
 
+        # WER 1001에서 드라이버를 못 찾았을 때 최신 미니덤프 헤더 보조 스캔
+        minidump_driver = None
+        if latest_event and not latest_event.get("faulting_driver") and minidumps:
+            dmp_path = minidumps[0].get("FullName")
+            if dmp_path:
+                drv, drv_info = self.inspect_minidump_for_driver(dmp_path, known_drivers)
+                if drv:
+                    minidump_driver = drv
+                    latest_event["faulting_driver"] = drv
+                    latest_event["driver_info"] = drv_info
+
         hw_score = 0
         sw_score = 0
         component_scores: Dict[str, int] = defaultdict(int)
@@ -306,6 +390,12 @@ $result | ConvertTo-Json -Depth 5 -Compress
             hw_score += 12
             component_scores["STORAGE"] += 12
             evidence_list.append(f"디스크 하드웨어 결함 감지: {unhealthy_disks[0].get('FriendlyName')}")
+
+        if unexp_list:
+            evidence_list.append(f"예기치 않은 시스템 종료 기록(Event ID 6008) {len(unexp_list)}건 감지됨")
+            if not events_timeline:
+                hw_score += 6
+                component_scores["PSU_OR_POWER"] += 6
 
         if latest_event:
             cat = latest_event["category"]
@@ -343,7 +433,8 @@ $result | ConvertTo-Json -Depth 5 -Compress
                 evidence_list.append("블루스크린 없이 전원이 픽 꺼짐 (파워서플라이 전력 차단 또는 과열 셧다운 의심)")
 
             if f_driver:
-                evidence_list.append(f"충돌 유발 드라이버 감지: {f_driver}")
+                src = "미니덤프(.dmp) 스캔" if minidump_driver == f_driver else "이벤트 로그"
+                evidence_list.append(f"충돌 유발 드라이버 감지 ({src}): {f_driver}")
                 if latest_event.get("driver_info"):
                     component_scores[latest_event["driver_info"].get("component", "DRIVER")] += 5
 
@@ -371,7 +462,7 @@ $result | ConvertTo-Json -Depth 5 -Compress
             verdict = "USER_ACTION"
             verdict_title = "사용자에 의한 강제 전원 끄기"
             confidence = "높음"
-        elif not events_timeline and not whea_list and not thermal_list and not unhealthy_disks:
+        elif not events_timeline and not whea_list and not thermal_list and not unhealthy_disks and not unexp_list:
             verdict = "HEALTHY"
             verdict_title = "최근 비정상 꺼짐 이력이 감지되지 않음"
             confidence = "높음"
@@ -394,11 +485,13 @@ $result | ConvertTo-Json -Depth 5 -Compress
             "latest_event": latest_event,
             "events_timeline": events_timeline,
             "evidence_list": evidence_list,
+            "system_info": system_info,
             "statistics": {
                 "total_recorded": len(events_timeline),
                 "crashes_24h": crashes_24h,
                 "crashes_7d": crashes_7d,
                 "minidump_count": len(minidumps),
+                "unexpected_shutdown_count": len(unexp_list),
             },
             "system_state": {
                 "fast_startup_enabled": fast_startup_enabled,
