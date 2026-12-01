@@ -27,6 +27,7 @@ class SystemShutdownAnalyzer:
         minidump_dir = os.path.join(system_root, "Minidump").replace("'", "''")
 
         ps_script = f"""
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $ProgressPreference = 'SilentlyContinue'
 $ErrorActionPreference = 'SilentlyContinue'
 
