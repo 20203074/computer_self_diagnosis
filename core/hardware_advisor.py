@@ -1,195 +1,58 @@
 # -*- coding: utf-8 -*-
 """
-하드웨어 부품 교체 및 점검 가이드 (Hardware Replacement Advisor)
-- 컴퓨터 초보자도 쉽게 이해할 수 있는 친절한 설명
-- 불필요한 지출을 막는 '교체 전 무료 자가 점검 체크리스트'
-- 부품별 구매 추천 기준 및 교체 난이도 제공
+하드웨어 부품 교체 및 점검 가이드 (JSON 외부 데이터 기반).
+- 실제 가이드 데이터는 data/hardware_guides.json에서 로드됩니다.
 """
 
-from typing import Dict, Any, List
+from typing import Any, Dict, List, Tuple
+from core.data_loader import load_hardware_guides
 
-HARDWARE_GUIDES = {
-    "PSU_OR_POWER": {
-        "component_name": "파워서플라이 (전원 공급 장치) 및 전원선",
-        "icon": "⚡",
-        "urgency": "높음",
-        "difficulty": "보통 (★★☆)",
-        "estimated_time": "20분 ~ 40분",
-        "estimated_cost": "6만 원 ~ 14만 원 대",
-        "why_it_happened": (
-            "컴퓨터가 에러 화면(블루스크린)조차 띄우지 못하고 '툭' 꺼지거나 재부팅되는 것은 "
-            "컴퓨터의 심장인 '파워서플라이'에서 순간적으로 전력이 끊겼거나 전압이 강하되었기 때문입니다.\n"
-            "특히 게임을 실행하거나 고부하 작업 시 꺼진다면 그래픽카드와 CPU가 순간적으로 요구하는 "
-            "피크 전력을 파워가 감당하지 못해 안전 차단 회로(OCP/OPP)가 작동했을 가능성이 큽니다."
-        ),
-        "pre_check_list": [
-            "1. 멀티탭 확인: PC 본체를 에어컨, 난로, 냉장고 등 고전력 가전제품과 같은 멀티탭에 꽂았는지 확인하고, 벽면 콘센트에 단독으로 꽂아보세요.",
-            "2. 전원 코드 접촉: 본체 뒷면에 꽂힌 두꺼운 220V 전원 케이블이 끝까지 꽉 꽂혀 있는지 확인하세요 (헐거우면 스파크 발생).",
-            "3. 파워 스위치 및 팬: 본체 뒤쪽 파워 내부 팬이 정상적으로 회전하는지 확인하세요 (팬 고장으로 과열 차단될 수 있음).",
-            "4. 케이스 내부 먼지 청소: 파워서플라이 통풍구에 먼지가 두껍게 쌓여 있으면 열을 방출하지 못해 긴급 차단됩니다."
-        ],
-        "purchase_guide": {
-            "title": "어떤 파워서플라이로 교체해야 하나요?",
-            "specs": [
-                "정격 용량(W): 현재 그래픽카드가 RTX 3060/4060급이면 600W~700W, RTX 4070급 이상이면 750W~850W 이상을 권장합니다.",
-                "효율 인증: 최소 '80 PLUS Bronze' 또는 '80 PLUS Gold' 인증 제품을 선택하세요 (전기요금 절감 및 내구성 보장).",
-                "신뢰할 수 있는 제조사: 마이크로닉스(Micronics), 시소닉(Seasonic), FSP, 슈퍼플라워(SuperFlower), 쿨러마스터 등 보증 기간 5~10년 제품 추천."
-            ]
-        },
-        "replacement_steps": [
-            "1. 컴퓨터 전원을 끄고 뒷면 전원 코드를 뽑은 후 본체 전원 버튼을 5초간 눌러 잔류 전원을 완전히 방전시킵니다.",
-            "2. 본체 측면 패널을 열고 메인보드 24핀, CPU 8핀, 그래픽카드 PCIe 전원, SSD SATA 케이블을 분리합니다.",
-            "3. 본체 뒷면의 파워서플라이 고정 나사 4개를 풀고 기존 파워를 꺼냅니다.",
-            "4. 새 파워서플라이를 장착하고 나사를 조인 뒤 케이블들을 제 위치에 '딸깍' 소리가 날 때까지 꽉 끼웁니다.",
-            "※ 초보자 팁: 기존 케이블을 분리하기 전에 스마트폰 카메라로 연결 부위를 미리 사진 찍어두면 다시 연결할 때 매우 쉽습니다!"
-        ]
-    },
-    "GPU": {
-        "component_name": "그래픽카드 (VGA / GPU)",
-        "icon": "🎮",
-        "urgency": "보통 ~ 높음",
-        "difficulty": "쉬움 ~ 보통 (★☆☆)",
-        "estimated_time": "10분 ~ 25분",
-        "estimated_cost": "무상 AS 기간 확인 우선 권장",
-        "why_it_happened": (
-            "화면이 멈추거나 검은 화면이 된 후 꺼지는 현상(VIDEO_TDR_FAILURE)은 그래픽카드가 "
-            "연산 중 응답을 멈췄기 때문입니다.\n"
-            "단순 드라이버 충돌일 수도 있으나, 게임 중 지속적으로 꺼진다면 그래픽카드 서멀구리스 경화로 인한 "
-            "과열(85도 이상), 냉각팬 고장, 비디오 메모리(VRAM) 결함 또는 노후화된 냉납 현상이 원인일 수 있습니다."
-        ),
-        "pre_check_list": [
-            "1. 소프트웨어 수리 먼저: 본 프로그램의 [소프트웨어 수리] 탭에서 그래픽 드라이버 클린 재설치(DDU 안내)를 먼저 해보세요.",
-            "2. 그래픽카드 쿨러 팬 확인: 본체를 열고 게임 실행 시 그래픽카드의 냉각팬이 잘 돌고 있는지 눈으로 확인하세요.",
-            "3. 보조 전원선 밀착: 그래픽카드에 꽂힌 8핀/12VHPWR 전원 케이블이 끝까지 꽉 물려 있는지 다시 꾹 눌러보세요.",
-            "4. 슬롯 재장착: 그래픽카드를 슬롯에서 뺐다가 금색 단자 부위를 안경 닦는 천으로 닦은 후 '딸깍' 소리가 나게 다시 꽂아보세요."
-        ],
-        "purchase_guide": {
-            "title": "그래픽카드 교체 또는 AS 가이드",
-            "specs": [
-                "무상 AS 확인: 그래픽카드는 제조사 시리얼 번호로 3년 무상 AS가 제공됩니다. 제조사(이엠텍, 조텍, 갤럭시 등) 고객센터에 시리얼을 조회하여 무상 리퍼를 먼저 받으세요.",
-                "새 제품 교체 시: 본인 케이스의 장착 가능 길이(mm)와 현재 파워서플라이 용량(W)을 반드시 확인해야 합니다.",
-                "가성비 추천군: FHD 환경(RTX 4060 등), QHD 환경(RTX 4070 SUPER / RX 7800XT 등)."
-            ]
-        },
-        "replacement_steps": [
-            "1. 전원을 끄고 본체 뒷면 모니터 케이블(DP/HDMI)과 그래픽카드 보조전원선을 분리합니다.",
-            "2. 케이스 뒤쪽 PCI 슬롯 고정 나사를 풀고, 메인보드 슬롯 끝의 걸쇠(래치)를 아래로 누르며 그래픽카드를 들어 올립니다.",
-            "3. 새 그래픽카드를 슬롯에 수직으로 딸깍 소리가 날 때까지 꽂고 나사를 조입니다.",
-            "4. 보조 전원 케이블을 단단히 연결하고 모니터 케이블을 본체 메인보드가 아닌 '그래픽카드 단자'에 연결합니다."
-        ]
-    },
-    "RAM": {
-        "component_name": "메모리 (RAM)",
-        "icon": "🧠",
-        "urgency": "보통",
-        "difficulty": "매우 쉬움 (★☆☆)",
-        "estimated_time": "5분 ~ 10분",
-        "estimated_cost": "3만 원 ~ 8만 원 대",
-        "why_it_happened": (
-            "컴퓨터가 꺼지면서 MEMORY_MANAGEMENT 또는 블루스크린 에러 코드가 매번 다르게 뜬다면 "
-            "RAM(메모리)에 오류가 발생했기 때문입니다.\n"
-            "메모리 금색 접촉 단자에 미세한 산화막(녹)이 생겼거나, 메인보드 램 슬롯 접촉 불량, "
-            "또는 램 모듈 내부의 특정 셀이 손상되었을 때 발생합니다."
-        ),
-        "pre_check_list": [
-            "1. 전설의 '지우개 청소': 램을 양쪽 걸쇠를 눌러 분리한 뒤, 금색 핀 부분을 부드러운 미술용 지우개로 살살 닦아주고 지우개 가루를 완전히 턴 후 다시 장착해 보세요 (접촉 불량 80% 해결!).",
-            "2. 1개씩 단독 테스트: 램이 2개 장착되어 있다면 1개만 2번 슬롯에 꽂고 부팅하여 정상 작동하는지 교대로 테스트해 불량 램을 찾아내세요.",
-            "3. XMP / EXPO 오버클럭 끄기: BIOS에서 램 오버클럭이 켜져 있다면 비활성화(순정 클럭)로 복구하세요."
-        ],
-        "purchase_guide": {
-            "title": "어떤 램을 사야 하나요?",
-            "specs": [
-                "규격 확인 (가장 중요): 본인 컴퓨터가 DDR4인지 DDR5인지 확인하세요 (호환되지 않음).",
-                "용량 구성: 16GB(8GB x 2개) 또는 32GB(16GB x 2개) 듀얼 채널 구성을 강력 추천합니다.",
-                "추천 브랜드: 삼성전자(순정 시금치), SK하이닉스, TeamGroup, 마이크론, 커세어."
-            ]
-        },
-        "replacement_steps": [
-            "1. 전원을 끄고 메인보드 램 슬롯 양쪽(또는 한쪽) 걸쇠를 바깥쪽으로 제낍니다.",
-            "2. 기존 램을 위로 수직으로 뽑아냅니다.",
-            "3. 새 램의 홈(가운데 파인 부분)과 슬롯의 돌기 위치를 맞춘 뒤, 양쪽 끝을 엄지손가락으로 '딸깍' 소리가 날 때까지 힘있게 누릅니다."
-        ]
-    },
-    "CPU_OR_MAINBOARD": {
-        "component_name": "CPU 프로세서 / CPU 쿨러 및 메인보드",
-        "icon": "🌡️",
-        "urgency": "매우 높음",
-        "difficulty": "어려움 (★★★)",
-        "estimated_time": "30분 ~ 60분",
-        "estimated_cost": "쿨러 점검(서멀구리스 5천원) / 부품 교체 시 수리점 권장",
-        "why_it_happened": (
-            "WHEA_UNCORRECTABLE_ERROR 또는 과열 셧다운은 컴퓨터의 두뇌인 CPU와 뼈대인 메인보드에서 "
-            "회복 불가능한 치명적 하드웨어 에러가 발생했음을 뜻합니다.\n"
-            "CPU 쿨러 펌프 고장이나 서멀구리스 말라붙음으로 온도가 100도를 넘어 강제 셧다운되었거나, "
-            "메인보드 전원부 고장 또는 CPU 코어 불량입니다."
-        ),
-        "pre_check_list": [
-            "1. CPU 쿨러 회전 확인: PC를 켰을 때 CPU 위 쿨러 팬이 힘차게 도는지 확인하세요.",
-            "2. 수랭 쿨러 고장 의심: 일체형 수랭 쿨러를 쓴다면 호스를 손으로 만졌을 때 물 흐르는 진동이 느껴지는지, 한쪽 호스만 비정상적으로 뜨겁지 않은지 확인하세요 (펌프 사망 확률 높음).",
-            "3. 서멀구리스 재도포: 3년 이상 컴퓨터를 썼다면 쿨러를 분리하고 굳어버린 서멀구리스를 닦아낸 후 새 서멀구리스를 발라주세요."
-        ],
-        "purchase_guide": {
-            "title": "CPU 쿨러 및 메인보드 교체 팁",
-            "specs": [
-                "CPU 쿨러 추천: 가성비 공랭 대장급 (Thermalright Peerless Assassin 120 SE, DEEPCOOL AG620 등 3~4만원대)이면 충분합니다.",
-                "수랭 쿨러: 보증 누수 보상 5년 이상을 제공하는 브랜드 (NZXT, 발키리, 3RSYS 등).",
-                "메인보드/CPU 교체: 조립 난이도가 높으므로 부품 구매 후 인근 공임나라/컴퓨터 전문 수리점에 공임비(3~5만원)를 주고 의뢰하시는 것을 추천합니다."
-            ]
-        },
-        "replacement_steps": [
-            "1. CPU 쿨러 교체는 기존 쿨러 나사를 풀고 무뽑기(CPU가 쿨러에 붙어 뽑히는 현상)를 방지하기 위해 좌우로 살살 비틀며 뗍니다.",
-            "2. CPU 표면의 굳은 서멀을 알코올 솜이나 화장지로 깨끗이 닦고 콩알 크기만큼 새 서멀구리스를 중앙에 짭니다.",
-            "3. 새 쿨러의 바닥 비닐 스티커(반드시 제거!)를 확인한 후 장착하고 나사를 대각선 방향으로 균등하게 조입니다."
-        ]
-    },
-    "STORAGE": {
-        "component_name": "SSD / 하드디스크 (저장장치)",
-        "icon": "💾",
-        "urgency": "매우 높음 (데이터 유실 위험)",
-        "difficulty": "쉬움 (★☆☆)",
-        "estimated_time": "15분 ~ 30분",
-        "estimated_cost": "6만 원 ~ 13만 원 대 (1TB 기준)",
-        "why_it_happened": (
-            "KERNEL_DATA_INPAGE_ERROR 또는 드라이브 읽기 오류로 인한 꺼짐은 윈도우가 설치된 "
-            "SSD나 하드디스크가 수명을 다했거나 배드섹터가 발생했음을 의미합니다.\n"
-            "이 경우 방치하면 소중한 사진, 문서, 개인 파일이 영구 유실될 수 있으므로 즉시 조치가 필요합니다."
-        ),
-        "pre_check_list": [
-            "1. ★즉시 중요 데이터 백업★: 외장하드, USB, 또는 네이버 MYBOX/구글 드라이브에 중요한 개인 문서와 사진을 지금 즉시 복사하세요!",
-            "2. SATA 케이블 점검: 일반 2.5인치 SSD/HDD를 사용 중이라면 데이터 케이블을 새것으로 교체해 보세요.",
-            "3. M.2 방열판 확인: NVMe SSD는 온도가 70도를 넘으면 스로틀링이나 드롭아웃(인식 끊김)이 발생하므로 방열판 장착 상태를 점검하세요."
-        ],
-        "purchase_guide": {
-            "title": "SSD 교체 추천 가이드",
-            "specs": [
-                "규격: M.2 NVMe (PCIe 4.0 지원 여부 메인보드 확인). 구형 본체는 SATA 2.5인치 SSD.",
-                "용량: 최소 1TB 이상 (500GB와 가격 차이가 적고 수명이 2배 더 김).",
-                "추천 제품: 삼성전자 990 PRO / 980, SK하이닉스 Platinum P41 / Gold P31, 마이크론 T500 (DRAM 탑재 모델 필수)."
-            ]
-        },
-        "replacement_steps": [
-            "1. 본체 전원을 끄고 메인보드의 M.2 슬롯에 장착된 기존 SSD의 작은 고정 나사를 풉니다.",
-            "2. SSD가 약 30도 각도로 비스듬히 들리면 슬롯 방향으로 살며시 뽑아냅니다.",
-            "3. 새 M.2 SSD를 비스듬히 꽂고 아래로 살짝 누른 뒤 나사로 고정합니다 (방열판이 있다면 결합).",
-            "4. USB 윈도우 설치 미디어를 이용해 Windows를 새로 클린 설치합니다."
-        ]
-    }
+HARDWARE_GUIDES: Dict[str, Dict[str, Any]] = load_hardware_guides()
+
+_FALLBACK_GUIDE: Dict[str, Any] = {
+    "menu_label": "⚡ 파워서플라이 (PSU) 및 전원선",
+    "component_name": "하드웨어 기본 점검 가이드",
+    "icon": "🔧",
+    "urgency": "확인 필요",
+    "difficulty": "보통",
+    "estimated_time": "15분 ~ 30분",
+    "estimated_cost": "점검 후 확인",
+    "why_it_happened": "하드웨어 가이드 데이터(data/hardware_guides.json)를 찾을 수 없어 기본 안내를 표시합니다.",
+    "pre_check_list": ["전원 케이블 및 본체 내부 부품 체결 상태를 점검해 주세요."],
+    "purchase_guide": {"title": "교체 전 확인 사항", "specs": ["정밀 진단 보고서를 참고해 호환 규격을 확인하세요."]},
+    "replacement_steps": ["전원 코드를 분리한 뒤 안전하게 점검을 진행하세요."],
 }
+
+
+def resolve_hardware_key(component_key: str) -> str:
+    """의심 부품 문자열을 유효한 HARDWARE_GUIDES 키로 정규화합니다."""
+    guides = load_hardware_guides()
+    if component_key in guides:
+        return component_key
+
+    upper = (component_key or "").upper()
+    if "GPU" in upper:
+        return "GPU"
+    if "RAM" in upper:
+        return "RAM"
+    if "CPU" in upper or "MAINBOARD" in upper or "THERMAL" in upper:
+        return "CPU_OR_MAINBOARD"
+    if "STORAGE" in upper or "DISK" in upper:
+        return "STORAGE"
+    return "PSU_OR_POWER"
 
 
 def get_hardware_advice(component_key: str) -> Dict[str, Any]:
     """의심 부품에 따른 맞춤 하드웨어 교체 가이드를 반환합니다."""
-    # 기본값은 PSU_OR_POWER
-    if component_key not in HARDWARE_GUIDES:
-        if "GPU" in component_key:
-            component_key = "GPU"
-        elif "RAM" in component_key:
-            component_key = "RAM"
-        elif "CPU" in component_key or "MAINBOARD" in component_key:
-            component_key = "CPU_OR_MAINBOARD"
-        elif "STORAGE" in component_key:
-            component_key = "STORAGE"
-        else:
-            component_key = "PSU_OR_POWER"
+    guides = load_hardware_guides()
+    resolved = resolve_hardware_key(component_key)
+    return guides.get(resolved) or guides.get("PSU_OR_POWER") or _FALLBACK_GUIDE
 
-    return HARDWARE_GUIDES[component_key]
+
+def get_hardware_menu_items() -> List[Tuple[str, str]]:
+    """UI 드롭다운용 (component_key, menu_label) 목록을 반환합니다."""
+    guides = load_hardware_guides()
+    return [
+        (key, info.get("menu_label", info.get("component_name", key)))
+        for key, info in guides.items()
+    ]

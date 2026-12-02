@@ -1,0 +1,57 @@
+{
+  "nvlddmkm.sys": {
+    "name": "NVIDIA GeForce 그래픽 드라이버",
+    "component": "GPU",
+    "recommendation": "NVIDIA 공식 최신 드라이버 클린 설치(DDU 권장) 또는 그래픽카드 쿨링 팬 상태 점검"
+  },
+  "amdkmdag.sys": {
+    "name": "AMD Radeon 그래픽 드라이버",
+    "component": "GPU",
+    "recommendation": "AMD Adrenalin 최신 드라이버 클린 설치 또는 GPU 온도 확인"
+  },
+  "igdkmd64.sys": {
+    "name": "Intel 내장 그래픽 드라이버",
+    "component": "GPU",
+    "recommendation": "인텔 드라이버 및 지원 도우미(DSA)를 통한 최신 내장 그래픽 드라이버 업데이트"
+  },
+  "dxgkrnl.sys": {
+    "name": "Microsoft DirectX 그래픽 커널",
+    "component": "GPU",
+    "recommendation": "외장 그래픽 드라이버 충돌로 DirectX 커널이 죽은 경우가 많습니다. 그래픽 드라이버를 재설치하세요."
+  },
+  "ntoskrnl.exe": {
+    "name": "Windows OS 커널 핵심 파일",
+    "component": "SYSTEM_INTEGRITY",
+    "recommendation": "커널 자체가 손상되었거나 불량 램으로 인한 메모리 데이터 오염입니다. SFC/DISM 수리 및 램 테스트 권장"
+  },
+  "tcpip.sys": {
+    "name": "TCP/IP 프로토콜 네트워크 드라이버",
+    "component": "NETWORK_DRIVER",
+    "recommendation": "유무선 랜카드(Realtek/Intel) 최신 드라이버 설치 및 네트워크 스택 리셋"
+  },
+  "rt640x64.sys": {
+    "name": "Realtek PCIe 기가비트 이더넷 드라이버",
+    "component": "NETWORK_DRIVER",
+    "recommendation": "Realtek 공식 사이트에서 최신 유선 랜 드라이버 다운로드 후 설치"
+  },
+  "vgk.sys": {
+    "name": "Riot Vanguard (발로란트 안티치트)",
+    "component": "SECURITY_SOFTWARE",
+    "recommendation": "뱅가드 안티치트 삭제 후 재설치 또는 Windows 가상화/보안 부팅(Secure Boot) 설정 점검"
+  },
+  "easyanticheat.sys": {
+    "name": "Easy Anti-Cheat 드라이버",
+    "component": "SECURITY_SOFTWARE",
+    "recommendation": "해당 게임의 안티치트 서비스 복구 실행 또는 백신 실시간 감시 예외 등록"
+  },
+  "storport.sys": {
+    "name": "Microsoft 스토리지 포트 드라이버",
+    "component": "STORAGE",
+    "recommendation": "SSD 펌웨어 업데이트 및 메인보드 칩셋 드라이버 업데이트, SSD 배드섹터 점검"
+  },
+  "storahci.sys": {
+    "name": "SATA AHCI 컨트롤러 드라이버",
+    "component": "STORAGE",
+    "recommendation": "SATA 케이블 점검, SSD 연결 포트 변경 또는 SSD 상태 검사"
+  }
+}
