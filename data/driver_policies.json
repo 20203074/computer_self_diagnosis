@@ -1,0 +1,119 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-02",
+  "age_thresholds_days": {
+    "DISPLAY": 180,
+    "NET": 730,
+    "SCSIADAPTER": 730,
+    "HDC": 730,
+    "MEDIA": 730,
+    "SYSTEM": 1095
+  },
+  "gpu_min_recommended": {
+    "nvidia": {
+      "min_version": "551.86",
+      "label": "NVIDIA GeForce Game Ready / Studio 드라이버",
+      "support_url": "https://www.nvidia.com/ko-kr/drivers/",
+      "notes": "551.86 미만 구버전은 최신 게임 및 Windows 11 24H2+ 환경에서 VIDEO_TDR_FAILURE(0x116) 발생 빈도가 높습니다."
+    },
+    "amd": {
+      "min_version": "31.0.24000.0",
+      "label": "AMD Software: Adrenalin Edition",
+      "support_url": "https://www.amd.com/ko/support/download/drivers.html",
+      "notes": "구버전 Radeon 드라이버는 DirectX 스케줄러 타임아웃 및 절전 복귀 블랙스크린 원인이 될 수 있습니다."
+    },
+    "intel": {
+      "min_version": "31.0.101.5000",
+      "label": "Intel 그래픽 드라이버 (Arc / Iris Xe / UHD)",
+      "support_url": "https://www.intel.co.kr/content/www/kr/ko/support/detect.html",
+      "notes": "인텔 드라이버 및 지원 도우미(DSA)를 통해 최신 그래픽·칩셋 드라이버 유지를 권장합니다."
+    }
+  },
+  "vendors": {
+    "nvidia": {
+      "name": "NVIDIA 공식 드라이버 다운로드",
+      "url": "https://www.nvidia.com/ko-kr/drivers/",
+      "keywords": ["nvidia", "geforce", "rtx", "gtx", "quadro", "nvlddmkm"]
+    },
+    "amd": {
+      "name": "AMD 공식 드라이버 및 지원 (GPU/칩셋)",
+      "url": "https://www.amd.com/ko/support/download/drivers.html",
+      "keywords": ["amd", "radeon", "ryzen", "amdkmdag", "ati"]
+    },
+    "intel": {
+      "name": "Intel 드라이버 및 지원 도우미 (DSA)",
+      "url": "https://www.intel.co.kr/content/www/kr/ko/support/detect.html",
+      "keywords": ["intel", "igdkmd", "i225", "i226", "ax200", "ax210", "be200"]
+    },
+    "realtek": {
+      "name": "Realtek 공식 다운로드 센터 (랜/오디오)",
+      "url": "https://www.realtek.com/Download/Index?cate_id=194&menu_id=297",
+      "keywords": ["realtek", "rt640x64", "rtwlan", "gbe family"]
+    },
+    "asus": {
+      "name": "ASUS 공식 다운로드 센터 (BIOS/칩셋)",
+      "url": "https://www.asus.com/kr/support/download-center/",
+      "keywords": ["asus", "asustek", "rog", "tuf", "prime"]
+    },
+    "msi": {
+      "name": "MSI 공식 고객지원 (BIOS/드라이버)",
+      "url": "https://kr.msi.com/support/download",
+      "keywords": ["msi", "micro-star"]
+    },
+    "gigabyte": {
+      "name": "GIGABYTE 공식 지원 센터",
+      "url": "https://www.gigabyte.com/kr/Support",
+      "keywords": ["gigabyte", "aorus"]
+    },
+    "asrock": {
+      "name": "ASRock 공식 지원 및 BIOS 다운로드",
+      "url": "https://www.asrock.com/support/index.kr.asp",
+      "keywords": ["asrock"]
+    },
+    "samsung": {
+      "name": "Samsung Magician (SSD 펌웨어/진단)",
+      "url": "https://semiconductor.samsung.com/kr/consumer-storage/support/tools/",
+      "keywords": ["samsung", "980", "990", "970", "870"]
+    },
+    "skhynix": {
+      "name": "SK hynix Drive Manager (SSD 펌웨어)",
+      "url": "https://ssd.skhynix.com/download/",
+      "keywords": ["sk hynix", "skhynix", "p41", "p31", "bc711", "bc901"]
+    },
+    "crucial": {
+      "name": "Crucial Storage Executive (SSD 펌웨어)",
+      "url": "https://www.crucial.kr/support/storage-executive",
+      "keywords": ["crucial", "micron", "t500", "p3", "p5"]
+    },
+    "wd": {
+      "name": "Western Digital / SanDisk Dashboard",
+      "url": "https://support-ko.wd.com/app/products/downloads/softwaredownloads",
+      "keywords": ["western digital", "wdc", "wd_black", "sn850", "sn770", "sandisk"]
+    },
+    "riot": {
+      "name": "Riot Games 고객지원 (Vanguard 문제 해결)",
+      "url": "https://support-valorant.riotgames.com/hc/ko",
+      "keywords": ["vgk.sys", "vanguard", "riot"]
+    },
+    "eac": {
+      "name": "Easy Anti-Cheat 공식 지원",
+      "url": "https://www.easy.ac/en-US/support/",
+      "keywords": ["easyanticheat"]
+    },
+    "ddu": {
+      "name": "Wagnardsoft DDU (그래픽 드라이버 클린 제거)",
+      "url": "https://www.wagnardsoft.com/display-driver-uninstaller-ddu",
+      "keywords": ["ddu"]
+    },
+    "windbg": {
+      "name": "Microsoft WinDbg / Windows 디버깅 도구",
+      "url": "https://learn.microsoft.com/ko-kr/windows-hardware/drivers/debugger/",
+      "keywords": ["windbg", "cdb"]
+    },
+    "lhm": {
+      "name": "LibreHardwareMonitor (실시간 온도/전압 센서 연동)",
+      "url": "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/releases",
+      "keywords": ["librehardwaremonitor"]
+    }
+  }
+}

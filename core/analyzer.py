@@ -11,12 +11,14 @@ from collections import defaultdict
 from datetime import datetime
 import json
 import os
-from pathlib import Path
 import re
 import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.data_loader import load_bugcheck_database, load_known_drivers
+from core.driver_advisor import DriverAdvisor
+from core.minidump_analyzer import MinidumpAnalyzer
+from core.sensors import HardwareSensorCollector
 
 
 class SystemShutdownAnalyzer:
@@ -44,6 +46,7 @@ $result = @{{
     FastStartup = $null
     Minidumps = @()
     SystemInfo = @{{}}
+    InstalledDrivers = @()
 }}
 
 # 1. Kernel-Power (Event ID 41)
@@ -97,8 +100,8 @@ if ($whea) {{
     }})
 }}
 
-# 5. 과열 긴급 셧다운 (Kernel-Power Event ID 86 / 125)
-$thermal = Get-WinEvent -FilterHashtable @{{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=86,125}} -MaxEvents 10
+# 5. 과열 긴급 셧다운 (Kernel-Power Event ID 86 전용 — Event ID 125는 정상 부팅 시 ACPI 열 영역 열거 로그이므로 제외)
+$thermal = Get-WinEvent -FilterHashtable @{{LogName='System'; ProviderName='Microsoft-Windows-Kernel-Power'; Id=86}} -MaxEvents 10
 if ($thermal) {{
     $result.ThermalEvents = @($thermal | ForEach-Object {{
         @{{
@@ -175,6 +178,23 @@ $result.SystemInfo = @{{
     GPUs = $gpuList
 }}
 
+# 10. 주요 장치 드라이버 버전 및 배포일 (구버전 경고 및 제조사 링크 매칭용)
+$pnpDrivers = Get-CimInstance Win32_PnPSignedDriver | Where-Object {{
+    $_.DeviceClass -in @('DISPLAY','NET','SCSIADAPTER','HDC','MEDIA') -and $_.DriverVersion -and $_.DeviceName
+}} | Select-Object -First 30
+if ($pnpDrivers) {{
+    $result.InstalledDrivers = @($pnpDrivers | ForEach-Object {{
+        $dDate = if ($_.DriverDate) {{ $_.DriverDate.ToString('yyyy-MM-dd') }} else {{ "" }}
+        @{{
+            DeviceClass = $_.DeviceClass
+            DeviceName = $_.DeviceName
+            Manufacturer = $_.Manufacturer
+            DriverVersion = $_.DriverVersion
+            DriverDate = $dDate
+        }}
+    }})
+}}
+
 $result | ConvertTo-Json -Depth 5 -Compress
 """
         startupinfo = None
@@ -198,6 +218,12 @@ $result | ConvertTo-Json -Depth 5 -Compress
         except Exception as e:
             self.raw_data = {"error": str(e)}
 
+        # 실시간 하드웨어 온도/전압 센서 수집 (LibreHardwareMonitor / nvidia-smi / WMI)
+        try:
+            self.raw_data["Sensors"] = HardwareSensorCollector.collect()
+        except Exception:
+            self.raw_data["Sensors"] = {}
+
         return self.raw_data
 
     @staticmethod
@@ -207,42 +233,6 @@ $result | ConvertTo-Json -Depth 5 -Compress
         if isinstance(value, dict):
             return [value]
         return []
-
-    @staticmethod
-    def inspect_minidump_for_driver(
-        dmp_path: str,
-        known_drivers: Dict[str, Dict[str, Any]],
-        max_bytes: int = 2 * 1024 * 1024,
-    ) -> Tuple[Optional[str], Optional[Dict[str, Any]]]:
-        """
-        미니덤프(.dmp) 파일 헤더(PAGEDUMP/PAGEDU64)를 검증하고
-        최대 2MB 범위에서 알려진 충돌 드라이버 모듈명을 경량 스캔합니다.
-        """
-        if not dmp_path:
-            return None, None
-        path = Path(dmp_path)
-        if not path.is_file():
-            return None, None
-        try:
-            with path.open("rb") as f:
-                blob = f.read(max_bytes)
-        except OSError:
-            return None, None
-
-        if len(blob) < 8 or not (blob.startswith(b"PAGEDUMP") or blob.startswith(b"PAGEDU64")):
-            return None, None
-
-        lower_ascii = blob.lower()
-        for drv_name, drv_info in known_drivers.items():
-            # ntoskrnl.exe는 거의 모든 덤프에 공통 포함되므로 마지막 후보로만 취급
-            if drv_name == "ntoskrnl.exe":
-                continue
-            if drv_name.encode("ascii", errors="ignore") in lower_ascii:
-                return drv_name, drv_info
-            if drv_name.encode("utf-16le", errors="ignore") in blob.lower():
-                return drv_name, drv_info
-
-        return None, None
 
     @staticmethod
     def _extract_driver_for_event(
@@ -287,8 +277,13 @@ $result | ConvertTo-Json -Depth 5 -Compress
 
         return None, None
 
-    def analyze(self, force_refresh: bool = True) -> Dict[str, Any]:
-        """수집된 데이터를 심층 분석하여 원인, 하드웨어/소프트웨어 분류, 교체/수리 지침을 도출합니다."""
+    def analyze(
+        self,
+        force_refresh: bool = True,
+        enable_cdb: bool = True,
+        use_online_symbols: bool = True,
+    ) -> Dict[str, Any]:
+        """수집된 데이터를 심층 분석하여 원인, 실시간 센서, 미니덤프, 드라이버 감사, 수리 지침을 도출합니다."""
         if force_refresh or not self.raw_data:
             self.collect_system_logs()
 
@@ -302,7 +297,9 @@ $result | ConvertTo-Json -Depth 5 -Compress
         thermal_list = self._ensure_list(self.raw_data.get("ThermalEvents"))
         disks = self._ensure_list(self.raw_data.get("Disks"))
         minidumps = self._ensure_list(self.raw_data.get("Minidumps"))
+        installed_drivers = self._ensure_list(self.raw_data.get("InstalledDrivers"))
         system_info = self.raw_data.get("SystemInfo") if isinstance(self.raw_data.get("SystemInfo"), dict) else {}
+        sensors = self.raw_data.get("Sensors") if isinstance(self.raw_data.get("Sensors"), dict) else {}
         fast_startup_enabled = self.raw_data.get("FastStartup", 0) == 1
 
         now = datetime.now()
@@ -339,15 +336,39 @@ $result | ConvertTo-Json -Depth 5 -Compress
             is_user_forced = (b_code_int == 0 and p_stamp != "0")
             is_sudden_power_loss = (b_code_int == 0 and p_stamp == "0")
 
+            # BugCheck 0x0이 사전에 등록되어 있더라도 전원 버튼 강제 종료(PowerButtonTimestamp != 0)가 최우선
+            if is_user_forced:
+                ev_name = "강제 종료(전원버튼)"
+                ev_title = "사용자 전원 버튼 강제 종료"
+                ev_category = "USER_ACTION"
+                ev_component = "USER"
+                ev_summary = "전원 버튼을 길게 눌러 PC를 강제 종료했습니다."
+            elif info:
+                ev_name = info["name"]
+                ev_title = info["title"]
+                ev_category = info["category"]
+                ev_component = info["component"]
+                ev_summary = info["summary"]
+            else:
+                ev_name = "순간 전력 차단" if is_sudden_power_loss else "알 수 없는 코드"
+                ev_title = "갑작스러운 전원 공급 중단" if is_sudden_power_loss else f"알 수 없는 오류 ({hex_code})"
+                ev_category = "HARDWARE" if is_sudden_power_loss else "COMPLEX"
+                ev_component = "PSU_OR_POWER" if is_sudden_power_loss else "UNKNOWN"
+                ev_summary = (
+                    "전원이 즉시 끊어져 덤프를 남기지 못했습니다."
+                    if is_sudden_power_loss
+                    else "표준 사전에 등록되지 않은 시스템 오류 코드입니다."
+                )
+
             events_timeline.append({
                 "time": time_str,
                 "bugcheck_code_int": b_code_int,
                 "bugcheck_code_hex": hex_code,
-                "name": info["name"] if info else ("강제 종료(전원버튼)" if is_user_forced else ("순간 전력 차단" if is_sudden_power_loss else "알 수 없는 코드")),
-                "title": info["title"] if info else ("사용자 전원 버튼 강제 종료" if is_user_forced else "갑작스러운 전원 공급 중단"),
-                "category": info["category"] if info else ("USER_ACTION" if is_user_forced else "HARDWARE"),
-                "component": info["component"] if info else ("USER" if is_user_forced else "PSU_OR_POWER"),
-                "summary": info["summary"] if info else ("전원 버튼을 길게 눌러 PC를 강제 종료했습니다." if is_user_forced else "전원이 즉시 끊어져 덤프를 남기지 못했습니다."),
+                "name": ev_name,
+                "title": ev_title,
+                "category": ev_category,
+                "component": ev_component,
+                "summary": ev_summary,
                 "faulting_driver": faulting_driver,
                 "driver_info": driver_info,
                 "is_user_forced": is_user_forced,
@@ -356,16 +377,22 @@ $result | ConvertTo-Json -Depth 5 -Compress
 
         latest_event = events_timeline[0] if events_timeline else None
 
-        # WER 1001에서 드라이버를 못 찾았을 때 최신 미니덤프 헤더 보조 스캔
+        # 최신 미니덤프(.dmp) 구조적 바이너리 헤더 파싱 + (설치 시) cdb.exe !analyze -v 심층 스택 분석
         minidump_driver = None
-        if latest_event and not latest_event.get("faulting_driver") and minidumps:
+        minidump_analysis: Optional[Dict[str, Any]] = None
+        if minidumps:
             dmp_path = minidumps[0].get("FullName")
             if dmp_path:
-                drv, drv_info = self.inspect_minidump_for_driver(dmp_path, known_drivers)
-                if drv:
-                    minidump_driver = drv
-                    latest_event["faulting_driver"] = drv
-                    latest_event["driver_info"] = drv_info
+                minidump_analysis = MinidumpAnalyzer.analyze_minidump(
+                    dmp_path,
+                    enable_cdb=enable_cdb,
+                    use_online_symbols=use_online_symbols,
+                )
+                cdb_drv = minidump_analysis.get("faulting_driver")
+                if latest_event and not latest_event.get("faulting_driver") and cdb_drv:
+                    minidump_driver = cdb_drv
+                    latest_event["faulting_driver"] = cdb_drv
+                    latest_event["driver_info"] = known_drivers.get(cdb_drv.lower())
 
         hw_score = 0
         sw_score = 0
@@ -383,7 +410,16 @@ $result | ConvertTo-Json -Depth 5 -Compress
         if thermal_list:
             hw_score += 14
             component_scores["CPU_OR_MAINBOARD"] += 14
-            evidence_list.append(f"과열 긴급 셧다운(Thermal Shutdown) 이벤트 감지됨 ({len(thermal_list)}건)")
+            evidence_list.append(f"과열 긴급 셧다운(Kernel-Power Event ID 86) 감지됨 ({len(thermal_list)}건)")
+
+        # 실시간 온도/전압 센서 경고 반영
+        for sw in sensors.get("warnings", []) if isinstance(sensors, dict) else []:
+            sev = sw.get("severity", "WARNING")
+            comp = sw.get("component", "CPU_OR_MAINBOARD")
+            pts = 8 if sev == "CRITICAL" else 4
+            hw_score += pts
+            component_scores[comp] += pts
+            evidence_list.append(f"[실시간 센서 {sev}] {sw.get('message', '')}")
 
         unhealthy_disks = [d for d in disks if d.get("HealthStatus", "Healthy") not in ("Healthy", "OK")]
         if unhealthy_disks:
@@ -403,7 +439,12 @@ $result | ConvertTo-Json -Depth 5 -Compress
             comp = latest_event["component"]
             f_driver = latest_event["faulting_driver"]
 
-            if cat == "HARDWARE":
+            if latest_event["is_sudden_power_loss"]:
+                # BugCheck 0x0(HARDWARE/PSU_OR_POWER) 중복 가산을 방지하고 단일 가중치(+12) 부여
+                hw_score += 12
+                component_scores["PSU_OR_POWER"] += 12
+                evidence_list.append("블루스크린 없이 전원이 픽 꺼짐 (파워서플라이 전력 차단 또는 과열 셧다운 의심)")
+            elif cat == "HARDWARE":
                 hw_score += 10
                 component_scores[comp] += 10
                 evidence_list.append(f"최근 이벤트가 하드웨어 결함형 오류({latest_event['title']})입니다.")
@@ -427,16 +468,39 @@ $result | ConvertTo-Json -Depth 5 -Compress
                     sw_score += 5
                     hw_score += 5
 
-            if latest_event["is_sudden_power_loss"]:
-                hw_score += 10
-                component_scores["PSU_OR_POWER"] += 10
-                evidence_list.append("블루스크린 없이 전원이 픽 꺼짐 (파워서플라이 전력 차단 또는 과열 셧다운 의심)")
-
             if f_driver:
-                src = "미니덤프(.dmp) 스캔" if minidump_driver == f_driver else "이벤트 로그"
+                src = "미니덤프 cdb 심층 스택 분석" if minidump_driver == f_driver else "이벤트 로그"
                 evidence_list.append(f"충돌 유발 드라이버 감지 ({src}): {f_driver}")
                 if latest_event.get("driver_info"):
                     component_scores[latest_event["driver_info"].get("component", "DRIVER")] += 5
+
+        if minidump_analysis and minidump_analysis.get("header"):
+            hdr = minidump_analysis["header"]
+            evidence_list.append(
+                f"최신 미니덤프 헤더 파싱({hdr.get('name')}): 코드 {hdr.get('bugcheck_code_hex')} · "
+                f"OS Build {hdr.get('os_build')} ({hdr.get('architecture')})"
+            )
+
+        # 드라이버 버전·연식 기반 구버전 경고 및 공식 제조사 지원 링크 매칭
+        cdb_avail = bool(
+            (minidump_analysis or {}).get("cdb_available")
+            if minidump_analysis is not None
+            else MinidumpAnalyzer.find_cdb_executable()
+        )
+        driver_audit = DriverAdvisor.evaluate(
+            installed_drivers=installed_drivers,
+            system_info=system_info,
+            disks=disks,
+            latest_event=latest_event,
+            sensors=sensors,
+            cdb_available=cdb_avail,
+        )
+        for dw in driver_audit.get("warnings", []):
+            if dw.get("severity") == "WARNING":
+                sw_score += 2
+                evidence_list.append(
+                    f"[구버전 드라이버 경고] {dw.get('device_name')}: {dw.get('reason')}"
+                )
 
         if fast_startup_enabled:
             evidence_list.append("Windows '빠른 시작 켜기'가 활성화되어 있어 드라이버 절전 복귀 오류 발생 가능성이 있습니다.")
@@ -486,6 +550,9 @@ $result | ConvertTo-Json -Depth 5 -Compress
             "events_timeline": events_timeline,
             "evidence_list": evidence_list,
             "system_info": system_info,
+            "sensors": sensors,
+            "minidump_analysis": minidump_analysis,
+            "driver_audit": driver_audit,
             "statistics": {
                 "total_recorded": len(events_timeline),
                 "crashes_24h": crashes_24h,

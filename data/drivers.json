@@ -2,21 +2,25 @@
   "nvlddmkm.sys": {
     "name": "NVIDIA GeForce 그래픽 드라이버",
     "component": "GPU",
+    "vendor": "nvidia",
     "recommendation": "NVIDIA 공식 최신 드라이버 클린 설치(DDU 권장) 또는 그래픽카드 쿨링 팬 상태 점검"
   },
   "amdkmdag.sys": {
     "name": "AMD Radeon 그래픽 드라이버",
     "component": "GPU",
+    "vendor": "amd",
     "recommendation": "AMD Adrenalin 최신 드라이버 클린 설치 또는 GPU 온도 확인"
   },
   "igdkmd64.sys": {
     "name": "Intel 내장 그래픽 드라이버",
     "component": "GPU",
+    "vendor": "intel",
     "recommendation": "인텔 드라이버 및 지원 도우미(DSA)를 통한 최신 내장 그래픽 드라이버 업데이트"
   },
   "dxgkrnl.sys": {
     "name": "Microsoft DirectX 그래픽 커널",
     "component": "GPU",
+    "vendor": "ddu",
     "recommendation": "외장 그래픽 드라이버 충돌로 DirectX 커널이 죽은 경우가 많습니다. 그래픽 드라이버를 재설치하세요."
   },
   "ntoskrnl.exe": {
@@ -32,22 +36,42 @@
   "rt640x64.sys": {
     "name": "Realtek PCIe 기가비트 이더넷 드라이버",
     "component": "NETWORK_DRIVER",
+    "vendor": "realtek",
     "recommendation": "Realtek 공식 사이트에서 최신 유선 랜 드라이버 다운로드 후 설치"
+  },
+  "netwtw10.sys": {
+    "name": "Intel Wireless Wi-Fi 드라이버",
+    "component": "NETWORK_DRIVER",
+    "vendor": "intel",
+    "recommendation": "인텔 드라이버 및 지원 도우미(DSA)에서 최신 Wi-Fi 드라이버 업데이트"
+  },
+  "netwtw14.sys": {
+    "name": "Intel Wireless Wi-Fi 6E/7 드라이버",
+    "component": "NETWORK_DRIVER",
+    "vendor": "intel",
+    "recommendation": "인텔 드라이버 및 지원 도우미(DSA)에서 최신 Wi-Fi 드라이버 업데이트"
   },
   "vgk.sys": {
     "name": "Riot Vanguard (발로란트 안티치트)",
     "component": "SECURITY_SOFTWARE",
+    "vendor": "riot",
     "recommendation": "뱅가드 안티치트 삭제 후 재설치 또는 Windows 가상화/보안 부팅(Secure Boot) 설정 점검"
   },
   "easyanticheat.sys": {
     "name": "Easy Anti-Cheat 드라이버",
     "component": "SECURITY_SOFTWARE",
+    "vendor": "eac",
     "recommendation": "해당 게임의 안티치트 서비스 복구 실행 또는 백신 실시간 감시 예외 등록"
   },
   "storport.sys": {
     "name": "Microsoft 스토리지 포트 드라이버",
     "component": "STORAGE",
     "recommendation": "SSD 펌웨어 업데이트 및 메인보드 칩셋 드라이버 업데이트, SSD 배드섹터 점검"
+  },
+  "stornvme.sys": {
+    "name": "Microsoft NVMe 스토리지 드라이버",
+    "component": "STORAGE",
+    "recommendation": "NVMe SSD 펌웨어 업데이트, M.2 방열판 온도 점검 및 재장착 확인"
   },
   "storahci.sys": {
     "name": "SATA AHCI 컨트롤러 드라이버",

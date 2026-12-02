@@ -1,9 +1,16 @@
 # -*- coding: utf-8 -*-
-"""핵심 엔진, JSON 데이터 로더, HistoryStore, 보안(화이트리스트/XSS), 수리 안전성 단위 테스트."""
+"""
+핵심 엔진, SQLite HistoryStore, 규칙 DB 자동 동기화, 실시간 센서,
+미니덤프 구조/cdb 스택 분석, 드라이버 감사, 보안 및 회귀 단위 테스트.
+"""
 
+import codecs
 from datetime import datetime
+import hashlib
+import json
 import os
 from pathlib import Path
+import struct
 import sys
 import tempfile
 import unittest
@@ -15,13 +22,22 @@ from controller.app_controller import AppController
 from core.analyzer import SystemShutdownAnalyzer
 from core.data_loader import (
     load_bugcheck_database,
+    load_driver_policies,
     load_hardware_guides,
     load_known_drivers,
 )
+from core.driver_advisor import (
+    DriverAdvisor,
+    compare_versions,
+    is_safe_https_url,
+    normalize_nvidia_version,
+)
 from core.hardware_advisor import get_hardware_advice, resolve_hardware_key
+from core.minidump_analyzer import MinidumpAnalyzer
 from core.repair_engine import (
     ALLOWED_REPAIR_TASKS,
     SoftwareRepairEngine,
+    _drain_log_file,
     build_elevated_worker_launch_spec,
     filter_progress_spam,
     format_progress_line,
@@ -29,19 +45,45 @@ from core.repair_engine import (
     parse_progress_line,
 )
 from core.report_generator import ReportGenerator
+from core.rules_sync import RulesSyncManager
+from core.sensors import HardwareSensorCollector
 from history.store import HistoryStore
 
 
+def _make_synthetic_pagedu64(
+    bugcheck_code: int = 0x116,
+    os_build: int = 26100,
+    params=(0x1, 0x2, 0x3, 0x4),
+    extra_tail: bytes = b"",
+) -> bytes:
+    buf = bytearray(0x1000)
+    buf[0:8] = b"PAGEDU64"
+    struct.pack_into("<II", buf, 0x08, 15, os_build)
+    struct.pack_into("<I", buf, 0x30, 12)
+    struct.pack_into("<I", buf, 0x38, bugcheck_code)
+    struct.pack_into("<QQQQ", buf, 0x40, *params)
+    struct.pack_into("<I", buf, 0xF88, 4)  # Small Memory Dump
+    return bytes(buf) + extra_tail
+
+
 class TestJsonDataAndSecurity(unittest.TestCase):
-    def test_json_databases_load_non_empty(self):
+    def test_json_databases_and_manifest_hashes(self):
         bugchecks = load_bugcheck_database()
         drivers = load_known_drivers()
         guides = load_hardware_guides()
+        policies = load_driver_policies()
         self.assertGreaterEqual(len(bugchecks), 20)
         self.assertIn(0x116, bugchecks)
         self.assertIn("nvlddmkm.sys", drivers)
         self.assertIn("PSU_OR_POWER", guides)
         self.assertIn("GPU", guides)
+        self.assertIn("vendors", policies)
+
+        data_dir = Path(__file__).resolve().parent.parent / "data"
+        manifest = json.loads((data_dir / "manifest.json").read_text(encoding="utf-8"))
+        for fname, meta in manifest["files"].items():
+            actual = hashlib.sha256((data_dir / fname).read_bytes()).hexdigest().lower()
+            self.assertEqual(actual, meta["sha256"].lower())
 
     def test_whitelist_rejects_arbitrary_task(self):
         with self.assertRaises(ValueError):
@@ -66,51 +108,96 @@ class TestJsonDataAndSecurity(unittest.TestCase):
             "Minidumps": [],
             "FastStartup": 0,
         }
-        result = analyzer.analyze(force_refresh=False)
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
         self.assertIsNone(result["latest_event"]["faulting_driver"])
 
-    def test_analyzer_whea_not_overwritten_by_lower_score(self):
+    def test_analyzer_user_forced_power_button_not_misdiagnosed_as_hardware(self):
+        """회귀 테스트: bugchecks.json에 0x0이 있더라도 전원 버튼 강제 종료는 USER_ACTION이어야 함."""
         analyzer = SystemShutdownAnalyzer()
         analyzer.raw_data = {
             "KernelPower": [
-                {"Time": "2026-11-30 10:00:00", "BugcheckCode": "59", "PowerButtonTimestamp": "0"}
+                {
+                    "Time": "2026-12-01 10:00:00",
+                    "BugcheckCode": "0",
+                    "PowerButtonTimestamp": "133700000000000000",
+                }
             ],
+            "UnexpectedShutdowns": [],
             "BugChecks": [],
-            "WheaErrors": [{"Time": "2026-11-30 10:00:00", "Id": 18, "Message": "CPU error"}],
-            "ThermalEvents": [{"Time": "2026-11-30 09:59:55", "Id": 86, "Message": "Thermal trip"}],
+            "WheaErrors": [],
+            "ThermalEvents": [],
             "Disks": [],
             "Minidumps": [],
             "FastStartup": 0,
         }
-        result = analyzer.analyze(force_refresh=False)
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertEqual(result["verdict"], "USER_ACTION")
+        self.assertEqual(result["latest_event"]["category"], "USER_ACTION")
+        self.assertTrue(result["latest_event"]["is_user_forced"])
+
+    def test_analyzer_sudden_power_loss_does_not_double_score_over_whea(self):
+        """회귀 테스트: BugCheck 0x0 전력 차단(+12)이 중복 가산되어 WHEA(+15)를 덮어쓰면 안 됨."""
+        analyzer = SystemShutdownAnalyzer()
+        analyzer.raw_data = {
+            "KernelPower": [
+                {"Time": "2026-12-01 10:00:00", "BugcheckCode": "0", "PowerButtonTimestamp": "0"}
+            ],
+            "BugChecks": [],
+            "WheaErrors": [{"Time": "2026-12-01 10:00:00", "Id": 18, "Message": "CPU error"}],
+            "ThermalEvents": [],
+            "Disks": [],
+            "Minidumps": [],
+            "FastStartup": 0,
+        }
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
         self.assertEqual(result["verdict"], "HARDWARE")
         self.assertEqual(result["primary_component"], "CPU_OR_MAINBOARD")
 
-    def test_analyzer_event_6008_and_minidump_driver_scan(self):
+    def test_analyzer_thermal_query_excludes_boot_event_125(self):
+        """회귀 테스트: 정상 부팅 정보 로그 Event ID 125가 과열 셧다운 필터에 포함되지 않아야 함."""
+        src = (Path(__file__).resolve().parent.parent / "core" / "analyzer.py").read_text(encoding="utf-8")
+        self.assertNotIn("Id=86,125", src)
+        self.assertIn("Id=86}", src)
+
+    def test_minidump_binary_header_and_no_false_positive_driver_scan(self):
+        """구조적 헤더 파싱이 정확히 동작하고, 로드 모듈 문자열(nvlddmkm.sys)만으로 오탐하지 않아야 함."""
         with tempfile.TemporaryDirectory() as tmpdir:
             dmp_file = Path(tmpdir) / "test.dmp"
-            dmp_file.write_bytes(b"PAGEDU64\x00\x00some_stack_data_nvlddmkm.sys_end")
+            dmp_file.write_bytes(
+                _make_synthetic_pagedu64(
+                    bugcheck_code=0x1A,
+                    os_build=26100,
+                    extra_tail=b"loaded_modules_nvlddmkm.sys_dxgkrnl.sys",
+                )
+            )
+            parsed = MinidumpAnalyzer.analyze_minidump(str(dmp_file), enable_cdb=False)
+            self.assertIsNotNone(parsed["header"])
+            self.assertEqual(parsed["header"]["bugcheck_code_hex"], "0x0000001A")
+            self.assertEqual(parsed["header"]["os_build"], 26100)
+            self.assertIsNone(parsed["faulting_driver"])
 
-            analyzer = SystemShutdownAnalyzer()
-            analyzer.raw_data = {
-                "KernelPower": [
-                    {"Time": "2026-11-30 14:20:00", "BugcheckCode": "278", "PowerButtonTimestamp": "0"}
-                ],
-                "UnexpectedShutdowns": [{"Time": "2026-11-30 14:19:50", "Message": "Unexpected shutdown"}],
-                "BugChecks": [],
-                "WheaErrors": [],
-                "ThermalEvents": [],
-                "Disks": [],
-                "Minidumps": [{"Name": "test.dmp", "FullName": str(dmp_file)}],
-                "SystemInfo": {"OS": "Windows 11", "CPU": "Ryzen 7", "RAM_GB": 32.0},
-                "FastStartup": 0,
-            }
-            result = analyzer.analyze(force_refresh=False)
-            self.assertEqual(result["latest_event"]["faulting_driver"], "nvlddmkm.sys")
-            self.assertEqual(result["statistics"]["unexpected_shutdown_count"], 1)
-            self.assertEqual(result["system_info"]["CPU"], "Ryzen 7")
+    def test_minidump_cdb_analyze_output_parser(self):
+        sample_cdb = """
+        BUGCHECK_CODE:  116
+        BUGCHECK_STR:  0x116
+        PROCESS_NAME:  Cyberpunk2077.exe
+        MODULE_NAME: nvlddmkm
+        IMAGE_NAME:  nvlddmkm.sys
+        FAILURE_BUCKET_ID:  0x116_IMAGE_nvlddmkm.sys
+        STACK_TEXT:
+        fffff801`11111111 fffff801`22222222 : nt!KeBugCheckEx
+        fffff801`33333333 fffff801`44444444 : dxgkrnl!TdrResetFromTimeout+0x15
+        fffff801`55555555 fffff801`66666666 : nvlddmkm+0x4a120
+        SYMBOL_NAME: nvlddmkm+4a120
+        """
+        parsed = MinidumpAnalyzer.parse_cdb_output(sample_cdb)
+        self.assertTrue(parsed["analyzed"])
+        self.assertEqual(parsed["faulting_driver"], "nvlddmkm.sys")
+        self.assertEqual(parsed["process_name"], "Cyberpunk2077.exe")
+        self.assertEqual(parsed["failure_bucket_id"], "0x116_IMAGE_nvlddmkm.sys")
+        self.assertEqual(len(parsed["stack_frames"]), 3)
 
-    def test_html_report_escapes_xss_payload_and_includes_system_info(self):
+    def test_html_report_escapes_xss_and_hides_hw_card_when_software_only(self):
         malicious_analysis = {
             "timestamp": "2026-11-30 10:00:00",
             "verdict": "SOFTWARE",
@@ -127,13 +214,28 @@ class TestJsonDataAndSecurity(unittest.TestCase):
                 "UptimeHours": 5.5,
                 "GPUs": [{"Name": "RTX 4070", "DriverVersion": "560.0"}],
             },
+            "sensors": {
+                "available": True,
+                "sources": ["nvidia-smi"],
+                "gpu_temp_c": 45.2,
+                "gpu_power_w": 38.5,
+                "voltages": [],
+                "warnings": [],
+            },
+            "driver_audit": {
+                "warnings": [],
+                "official_links": [
+                    {"name": "NVIDIA", "url": "https://www.nvidia.com/ko-kr/drivers/", "reason": "GPU"},
+                    {"name": "Bad", "url": "javascript:alert(1)", "reason": "XSS"},
+                ],
+            },
             "evidence_list": ["<img src=x onerror=alert(1)>"],
             "events_timeline": [
                 {
                     "time": "2026-11-30 10:00:00",
-                    "category": "SOFTWARE",
+                    "category": "USER_ACTION",
                     "title": "<b>bad</b>",
-                    "bugcheck_code_hex": "0x0000003B",
+                    "bugcheck_code_hex": "0x00000000",
                     "faulting_driver": "<script>bad.sys</script>",
                     "summary": "test & check",
                 }
@@ -143,12 +245,14 @@ class TestJsonDataAndSecurity(unittest.TestCase):
         html_out = ReportGenerator.build_html_report(malicious_analysis)
         self.assertNotIn("<script>alert(1)</script>", html_out)
         self.assertIn("&lt;script&gt;alert(1)&lt;/script&gt;", html_out)
-        self.assertIn("RTX 4070", html_out)
-        self.assertNotIn("<img src=x onerror=alert(1)>", html_out)
+        self.assertNotIn("javascript:alert(1)", html_out)
+        self.assertIn("badge-user", html_out)
+        self.assertNotIn("하드웨어 부품 점검 및 교체 안내", html_out)
+        self.assertIn("45.2", html_out)
 
         txt_out = ReportGenerator.build_text_report(malicious_analysis)
-        self.assertIn("[0. 시스템 하드웨어 및 OS 사양]", txt_out)
-        self.assertIn("Intel i7", txt_out)
+        self.assertIn("[0-1. 실시간 온도 · 전압 · 전력 센서]", txt_out)
+        self.assertIn("45.2 °C", txt_out)
 
     def test_controller_hardware_label_sync(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -172,7 +276,7 @@ class TestJsonDataAndSecurity(unittest.TestCase):
         self.assertAlmostEqual(parsed[0], 0.42, places=2)
         self.assertEqual(parsed[1], "3/6 DISM 점검 중")
 
-    def test_history_store_dedup_and_infographic_aggregation(self):
+    def test_sqlite_history_store_dedup_filtering_and_before_after_comparison(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             store = HistoryStore(history_dir=Path(tmpdir))
             sample_analysis = {
@@ -181,7 +285,7 @@ class TestJsonDataAndSecurity(unittest.TestCase):
                 "verdict_title": "하드웨어 의심",
                 "confidence": "높음",
                 "primary_component": "PSU_OR_POWER",
-                "statistics": {"crashes_24h": 2, "crashes_7d": 2, "minidump_count": 0},
+                "statistics": {"crashes_24h": 2, "crashes_7d": 3, "minidump_count": 0},
                 "events_timeline": [
                     {
                         "time": "2026-12-01 02:15:00",
@@ -192,30 +296,231 @@ class TestJsonDataAndSecurity(unittest.TestCase):
                         "summary": "전원 차단",
                     },
                     {
-                        "time": "2026-11-30 21:30:00",
+                        "time": "2026-11-28 21:30:00",
                         "category": "SOFTWARE",
                         "component": "GPU",
                         "bugcheck_code_hex": "0x00000116",
                         "title": "VIDEO_TDR_FAILURE",
                         "summary": "드라이버 타임아웃",
                     },
+                    {
+                        "time": "2026-11-10 15:00:00",
+                        "category": "SOFTWARE",
+                        "component": "DRIVER",
+                        "bugcheck_code_hex": "0x0000003B",
+                        "title": "과거 크래시",
+                        "summary": "20일 전 이벤트",
+                    },
                 ],
             }
-            # 같은 분석을 2번 기록해도 이벤트 중복은 제거되어야 함
             store.record_analysis(sample_analysis)
             store.record_analysis(sample_analysis)
 
-            summary = store.build_infographic_summary(
-                days=7, reference_now=datetime(2026, 12, 1, 12, 0, 0)
+            # 14일 필터: 11-10 이벤트는 제외되어 2건만 조회되어야 함
+            summary_14 = store.build_infographic_summary(
+                days=14, reference_now=datetime(2026, 12, 1, 12, 0, 0)
             )
-            self.assertEqual(summary["total_snapshots"], 2)
-            self.assertEqual(summary["total_events"], 2)
-            self.assertEqual(summary["category_counts"]["HARDWARE"], 1)
-            self.assertEqual(summary["category_counts"]["SOFTWARE"], 1)
+            self.assertEqual(summary_14["backend"], "sqlite3")
+            self.assertEqual(summary_14["total_snapshots"], 2)
+            self.assertEqual(summary_14["total_events"], 2)
+            self.assertEqual(summary_14["total_all_events"], 3)
 
-            period_dict = dict(summary["period_counts"])
-            self.assertEqual(period_dict["새벽 (00-05)"], 1)
-            self.assertEqual(period_dict["저녁 (18-23)"], 1)
+            # 원인 유형 필터: HARDWARE만 조회 시 1건
+            summary_hw = store.build_infographic_summary(
+                days=0, category="HARDWARE", reference_now=datetime(2026, 12, 1, 12, 0, 0)
+            )
+            self.assertEqual(summary_hw["total_events"], 1)
+
+            # 수리 전/후 비교 테스트: 12-01 10:00에 수리 완료 -> 수리 전 7일 2건 vs 수리 후 0건 -> IMPROVED
+            store.record_repair_action(
+                task_id="full_repair",
+                task_title="원클릭 통합 시스템 자동 수리",
+                success=True,
+                executed_at="2026-12-01 10:00:00",
+            )
+            comp = store.get_before_after_repair_comparison(
+                window_days=7, reference_now=datetime(2026, 12, 5, 10, 0, 0)
+            )
+            self.assertTrue(comp["has_repair"])
+            self.assertEqual(comp["before_count"], 2)
+            self.assertEqual(comp["after_count"], 0)
+            self.assertEqual(comp["trend"], "IMPROVED")
+
+    def test_sqlite_history_store_migrates_legacy_json(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            legacy_file = tmp_path / "diagnosis_history.json"
+            legacy_file.write_text(
+                json.dumps({
+                    "version": 1,
+                    "snapshots": [{"recorded_at": "2026-11-29 10:00:00", "verdict": "SOFTWARE"}],
+                    "events": [{
+                        "time": "2026-11-29 09:00:00",
+                        "category": "SOFTWARE",
+                        "component": "GPU",
+                        "bugcheck_code_hex": "0x00000116",
+                        "title": "Legacy TDR",
+                        "summary": "migrated",
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            store = HistoryStore(history_dir=tmp_path)
+            loaded = store.load()
+            self.assertEqual(len(loaded["snapshots"]), 1)
+            self.assertEqual(len(loaded["events"]), 1)
+            self.assertEqual(loaded["events"][0]["title"], "Legacy TDR")
+            self.assertTrue((tmp_path / "diagnosis_history.json.migrated").is_file())
+
+    def test_rules_sync_etag_sha256_and_integrity_rejection(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_path = Path(tmpdir)
+            cache_dir = tmp_path / "cache"
+            bundled_dir = Path(__file__).resolve().parent.parent / "data"
+
+            new_drivers = json.loads((bundled_dir / "drivers.json").read_text(encoding="utf-8"))
+            new_drivers["testdrv.sys"] = {"name": "Test Driver", "component": "GPU"}
+            new_drivers_bytes = json.dumps(new_drivers, ensure_ascii=False).encode("utf-8")
+            new_drivers_hash = hashlib.sha256(new_drivers_bytes).hexdigest()
+
+            bug_bytes = (bundled_dir / "bugchecks.json").read_bytes()
+            hw_bytes = (bundled_dir / "hardware_guides.json").read_bytes()
+            pol_bytes = (bundled_dir / "driver_policies.json").read_bytes()
+
+            manifest = {
+                "schema_version": 1,
+                "rules_version": "2026.12.99",
+                "files": {
+                    "bugchecks.json": {"sha256": hashlib.sha256(bug_bytes).hexdigest()},
+                    "drivers.json": {"sha256": new_drivers_hash},
+                    "hardware_guides.json": {"sha256": hashlib.sha256(hw_bytes).hexdigest()},
+                    "driver_policies.json": {"sha256": hashlib.sha256(pol_bytes).hexdigest()},
+                },
+            }
+            manifest_bytes = json.dumps(manifest).encode("utf-8")
+
+            calls = []
+
+            def fake_fetch(url: str, headers: dict, _timeout: float):
+                calls.append((url, dict(headers)))
+                if url.endswith("/manifest.json"):
+                    if headers.get("If-None-Match") == '"etag-v99"':
+                        return 304, b"", {"etag": '"etag-v99"'}
+                    return 200, manifest_bytes, {"etag": '"etag-v99"'}
+                if url.endswith("/drivers.json"):
+                    return 200, new_drivers_bytes, {"etag": '"etag-drv"'}
+                return 404, b"", {}
+
+            mgr = RulesSyncManager(
+                base_url="https://example.com/rules",
+                cache_dir=cache_dir,
+                bundled_dir=bundled_dir,
+                fetcher=fake_fetch,
+            )
+            # 1차 동기화: 해시가 다른 drivers.json만 선택 다운로드해야 함
+            res1 = mgr.sync()
+            self.assertTrue(res1["ok"])
+            self.assertEqual(res1["status"], "updated")
+            self.assertEqual(res1["updated_files"], ["drivers.json"])
+            self.assertTrue((cache_dir / "drivers.json").is_file())
+
+            # 2차 동기화: ETag 304로 추가 파일 다운로드 0건
+            calls.clear()
+            res2 = mgr.sync()
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["status"], "up_to_date")
+            self.assertEqual(len(calls), 1)
+
+            # SHA-256 변조 차단 테스트
+            def tampered_fetch(url: str, _headers: dict, _timeout: float):
+                if url.endswith("/manifest.json"):
+                    return 200, manifest_bytes, {"etag": '"etag-tampered"'}
+                return 200, b'{"evil.sys": {"component": "GPU"}}', {}
+
+            mgr_bad = RulesSyncManager(
+                base_url="https://example.com/rules",
+                cache_dir=tmp_path / "cache_bad",
+                bundled_dir=bundled_dir,
+                fetcher=tampered_fetch,
+            )
+            res_bad = mgr_bad.sync()
+            self.assertEqual(res_bad["updated_files"], [])
+            self.assertFalse((tmp_path / "cache_bad" / "drivers.json").exists())
+
+            # HTTP 비보안 URL 거부 테스트
+            with self.assertRaises(ValueError):
+                RulesSyncManager(base_url="http://insecure.example.com/rules")
+
+    def test_sensors_nvidia_smi_and_lhm_voltage_thermal_warnings(self):
+        nvidia_out = "NVIDIA GeForce RTX 3060, 42.38, 39.59, 0, 621.24\n"
+        parsed_nv = HardwareSensorCollector.parse_nvidia_smi_output(nvidia_out)
+        self.assertEqual(len(parsed_nv), 1)
+        self.assertAlmostEqual(parsed_nv[0]["temp_c"], 42.38, places=2)
+        self.assertEqual(parsed_nv[0]["driver_version"], "621.24")
+
+        wmi_payload = {
+            "Provider": "LibreHardwareMonitor",
+            "Sensors": [
+                {"Name": "CPU Package", "SensorType": "Temperature", "Value": 93.5, "HardwareType": "Cpu", "HardwareName": "Ryzen 5"},
+                {"Name": "+12V", "SensorType": "Voltage", "Value": 11.10, "HardwareType": "Motherboard", "HardwareName": "B550M"},
+            ],
+        }
+        evaluated = HardwareSensorCollector.normalize_and_evaluate(wmi_payload, parsed_nv)
+        self.assertTrue(evaluated["lhm_connected"])
+        self.assertEqual(evaluated["cpu_temp_c"], 93.5)
+        self.assertEqual(evaluated["gpu_temp_c"], 42.4)
+        comps = {w["component"] for w in evaluated["warnings"]}
+        self.assertIn("CPU_OR_MAINBOARD", comps)
+        self.assertIn("PSU_OR_POWER", comps)
+
+    def test_driver_advisor_version_normalization_warnings_and_links(self):
+        self.assertEqual(normalize_nvidia_version("32.0.16.2124"), "621.24")
+        self.assertEqual(normalize_nvidia_version("31.0.15.4601"), "546.01")
+        self.assertEqual(compare_versions("546.01", "551.86"), -1)
+        self.assertEqual(compare_versions("621.24", "551.86"), 1)
+        self.assertTrue(is_safe_https_url("https://www.nvidia.com/ko-kr/drivers/"))
+        self.assertFalse(is_safe_https_url("javascript:alert(1)"))
+
+        audit = DriverAdvisor.evaluate(
+            installed_drivers=[
+                {
+                    "DeviceClass": "DISPLAY",
+                    "DeviceName": "NVIDIA GeForce RTX 3060",
+                    "Manufacturer": "NVIDIA",
+                    "DriverVersion": "31.0.15.4601",
+                    "DriverDate": "2023-10-31",
+                },
+                {
+                    "DeviceClass": "NET",
+                    "DeviceName": "Realtek PCIe GbE Family Controller",
+                    "Manufacturer": "Realtek",
+                    "DriverVersion": "10.63.1014.2022",
+                    "DriverDate": "2022-10-14",
+                },
+                {
+                    "DeviceClass": "MEDIA",
+                    "DeviceName": "High Definition Audio Device",
+                    "Manufacturer": "Microsoft",
+                    "DriverVersion": "10.0.26100.1",
+                    "DriverDate": "2020-01-01",
+                },
+            ],
+            system_info={
+                "CPU": "AMD Ryzen 5 5600X",
+                "Mainboard": "ASUSTeK PRIME B550M-K",
+                "GPUs": [{"Name": "NVIDIA GeForce RTX 3060", "DriverVersion": "31.0.15.4601"}],
+            },
+            disks=[{"FriendlyName": "Samsung SSD 980 PRO 1TB"}],
+            reference_now=datetime(2026, 12, 2),
+        )
+        # GPU 구버전 + Realtek 구버전은 경고, Microsoft 기본 오디오는 스킵
+        warned_names = [w["device_name"] for w in audit["warnings"]]
+        self.assertIn("NVIDIA GeForce RTX 3060", warned_names)
+        self.assertIn("Realtek PCIe GbE Family Controller", warned_names)
+        self.assertNotIn("High Definition Audio Device", warned_names)
+
+        vendors = {lk["vendor"] for lk in audit["official_links"]}
+        self.assertTrue({"nvidia", "asus", "amd", "realtek", "samsung"}.issubset(vendors))
 
     def test_dism_smart_repair_skips_restore_when_healthy(self):
         engine = SoftwareRepairEngine()
@@ -253,13 +558,58 @@ class TestJsonDataAndSecurity(unittest.TestCase):
             self.assertIn(["net", "start", "wuauserv"], calls)
             self.assertIn(["net", "start", "bits"], calls)
 
-    def test_repair_engine_detects_cancel_file(self):
+    def test_repair_engine_cancel_file_and_reset_cancel(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             cancel_flag = Path(tmpdir) / "worker.cancel"
             engine = SoftwareRepairEngine(cancel_file=cancel_flag)
             self.assertFalse(engine.is_cancel_requested())
             cancel_flag.write_text("CANCEL", encoding="utf-8")
             self.assertTrue(engine.is_cancel_requested())
+
+        # 관리자 모드 재실행 시 이전 cancel 상태가 초기화되어야 함
+        engine2 = SoftwareRepairEngine()
+        engine2.cancel()
+        self.assertTrue(engine2.is_cancel_requested())
+        with patch.object(engine2, "run_sfc_repair", return_value=True) as mock_sfc:
+            self.assertTrue(engine2.execute_task_sync("sfc"))
+            self.assertFalse(engine2.is_cancel_requested())
+            mock_sfc.assert_called_once()
+
+    def test_schedule_memory_diagnostic_uses_runas_when_non_admin(self):
+        engine = SoftwareRepairEngine()
+        with patch("core.repair_engine.is_admin", return_value=False), patch(
+            "core.repair_engine.ctypes.windll.shell32.ShellExecuteW", return_value=42
+        ) as mock_shell:
+            ok = engine.schedule_memory_diagnostic()
+            self.assertTrue(ok)
+            mock_shell.assert_called_once_with(None, "runas", "mdsched.exe", None, None, 1)
+
+    def test_incremental_utf8_log_drain_and_sfc_utf16_decode(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "worker.log"
+            # 한글 UTF-8 3바이트 문자를 중간에서 잘라 기록해도 깨지지 않아야 함
+            full_bytes = "한글 로그 완료\n@@PROGRESS:1.000|완료".encode("utf-8")
+            log_file.write_bytes(full_bytes[:5])
+            logs = []
+            progs = []
+            state = {
+                "byte_offset": 0,
+                "decoder": codecs.getincrementaldecoder("utf-8")(errors="replace"),
+                "buffer": "",
+            }
+            _drain_log_file(log_file, state, logs.append, lambda r, s: progs.append((r, s)), flush_partial=False)
+            self.assertEqual(logs, [])
+
+            with log_file.open("ab") as f:
+                f.write(full_bytes[5:])
+            _drain_log_file(log_file, state, logs.append, lambda r, s: progs.append((r, s)), flush_partial=True)
+            self.assertEqual(logs, ["한글 로그 완료"])
+            self.assertEqual(progs, [(1.0, "완료")])
+
+        # sfc.exe UTF-16LE 출력 디코딩 확인
+        sfc_bytes = "Windows 리소스 보호가 무결성 위반을 발견하지 못했습니다.".encode("utf-16-le")
+        decoded = SoftwareRepairEngine._decode_console_line(sfc_bytes, "cp949")
+        self.assertIn("무결성 위반", decoded)
 
 
 if __name__ == "__main__":

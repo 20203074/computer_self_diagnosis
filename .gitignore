@@ -9,12 +9,18 @@ dist/
 *.spec
 *.exe
 
-# Logs, local history JSON, cache, and temp test reports
+# Logs, local history SQLite/JSON, cache, rules sync cache, and temp test reports
 *.log
 *.tmp
+*.db
+*.db-wal
+*.db-shm
 *.history.json
 diagnosis_history.json
+diagnosis_history.json.migrated
+diagnosis_history.db
 last_analysis_cache.json
+rules_cache/
 local_history/
 history_data/
 test_report.txt

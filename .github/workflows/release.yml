@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   test:
-    name: Syntax Check & Unit Tests
+    name: Syntax Check, Rules Manifest & Unit Tests
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -27,13 +27,23 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Validate JSON data files
+      - name: Validate JSON data files and manifest SHA-256 checksums
         shell: pwsh
         run: |
           foreach ($f in Get-ChildItem data\*.json) {
             $null = Get-Content $f.FullName -Raw -Encoding UTF8 | ConvertFrom-Json
             Write-Host "VALID JSON: $($f.Name)"
           }
+          python -c "
+          import hashlib, json
+          from pathlib import Path
+          m = json.loads(Path('data/manifest.json').read_text(encoding='utf-8'))
+          for name, meta in m['files'].items():
+              actual = hashlib.sha256((Path('data') / name).read_bytes()).hexdigest().lower()
+              expected = meta['sha256'].lower()
+              assert actual == expected, f'{name} SHA-256 mismatch: {actual} != {expected}'
+              print(f'VERIFIED MANIFEST: {name} ({actual[:12]}...)')
+          "
 
       - name: Compile check
         run: python -m compileall -q main.py core controller history ui tests
@@ -42,12 +52,14 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   release:
-    name: Build & Publish Windows Release (.exe)
+    name: Build, Sign (Optional) & Publish Windows Release (.exe)
     needs: test
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: windows-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -71,12 +83,48 @@ jobs:
             --collect-all customtkinter `
             main.py
 
+      - name: Optional Windows Authenticode Code Signing
+        shell: pwsh
+        env:
+          WINDOWS_SIGN_CERT_PFX: ${{ secrets.WINDOWS_SIGN_CERT_PFX }}
+          WINDOWS_SIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGN_CERT_PASSWORD }}
+          WINDOWS_SIGN_TIMESTAMP_URL: ${{ secrets.WINDOWS_SIGN_TIMESTAMP_URL }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT_PFX)) {
+            Write-Host "NOTICE: WINDOWS_SIGN_CERT_PFX secret is not configured. Publishing unsigned binary with SHA256SUMS.txt + GitHub Build Attestation."
+            Write-Host "See docs/CODE_SIGNING.md to enable Authenticode signing and eliminate Windows SmartScreen warnings."
+            exit 0
+          }
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_SIGN_CERT_PFX))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+              Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) {
+              throw "signtool.exe not found in Windows Kits"
+            }
+            $tsUrl = if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_TIMESTAMP_URL)) { "http://timestamp.digicert.com" } else { $env:WINDOWS_SIGN_TIMESTAMP_URL }
+            & $signtool sign /f $pfxPath /p $env:WINDOWS_SIGN_CERT_PASSWORD /fd SHA256 /tr $tsUrl /td SHA256 /d "PC ShutDown Doctor" "dist\PC_ShutDown_Doctor.exe"
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+            & $signtool verify /pa /v "dist\PC_ShutDown_Doctor.exe"
+            if ($LASTEXITCODE -ne 0) { throw "signtool verify failed with exit code $LASTEXITCODE" }
+            Write-Host "CODE SIGNING VERIFIED: dist\PC_ShutDown_Doctor.exe"
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+
       - name: Generate SHA-256 checksum
         shell: pwsh
         run: |
           $hash = (Get-FileHash -Path "dist\PC_ShutDown_Doctor.exe" -Algorithm SHA256).Hash.ToLower()
           "$hash  PC_ShutDown_Doctor.exe" | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding utf8 -NoNewline
           Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Generate GitHub Artifact Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "dist/PC_ShutDown_Doctor.exe"
 
       - name: Create GitHub Release
         env:

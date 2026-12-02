@@ -1,18 +1,35 @@
 # -*- coding: utf-8 -*-
 """
-4번 탭: 이슈 이력 인포그래픽 대시보드 & 타임라인 뷰.
+4번 탭: 로컬 SQLite 기반 이슈 이력 인포그래픽 대시보드, 기간/유형 필터 & 수리 전/후 비교 뷰.
 - 외부 차트 라이브러리 없이 순수 Tkinter Canvas 벡터 차트로
-  (1) 최근 14일 날짜별 발생 추이, (2) 시간대별 발생 분포, (3) 원인 유형 비율을 시각화합니다.
+  (1) 기간별 날짜 추이, (2) 시간대별 발생 분포, (3) 원인 유형 비율을 시각화합니다.
+- SQLite 쿼리 기반 기간 필터(7일/14일/30일/전체) 및 원인 유형 필터를 지원합니다.
+- 소프트웨어 수리 전/후 7일간 크래시 빈도 변화를 자동 비교해 표시합니다.
 """
 
 import tkinter as tk
 from tkinter import messagebox
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import customtkinter as ctk
 
 from controller.app_controller import AppController
 from controller.theme import CATEGORY_STYLES, COLORS
+
+PERIOD_OPTIONS: Dict[str, int] = {
+    "최근 7일": 7,
+    "최근 14일": 14,
+    "최근 30일": 30,
+    "전체 기간": 0,
+}
+
+CATEGORY_FILTER_OPTIONS: Dict[str, Optional[str]] = {
+    "전체 유형": None,
+    "하드웨어": "HARDWARE",
+    "소프트웨어": "SOFTWARE",
+    "복합": "COMPLEX",
+    "사용자 강제종료": "USER_ACTION",
+}
 
 
 class HistoryTab:
@@ -21,41 +38,84 @@ class HistoryTab:
         self.fonts = fonts
         self.controller = controller
         self._last_summary: Dict[str, Any] = {}
+        self._selected_days: int = 14
+        self._selected_category: Optional[str] = None
         self._build()
 
     def _build(self):
-        # 상단 헤더 및 로컬 이력 요약 바
+        # 상단 헤더 및 필터 컨트롤 바
         header = ctk.CTkFrame(self.parent, fg_color=COLORS["surface"], corner_radius=10)
         header.pack(fill="x", padx=10, pady=(10, 6))
 
         top_row = ctk.CTkFrame(header, fg_color="transparent")
-        top_row.pack(fill="x", padx=14, pady=10)
+        top_row.pack(fill="x", padx=14, pady=(10, 4))
 
         ctk.CTkLabel(
             top_row,
-            text="📊 이슈 발생 이력 인포그래픽 대시보드",
+            text="📊 이슈 발생 이력 대시보드 (SQLite)",
             font=self.fonts["header"],
             text_color=COLORS["accent"],
         ).pack(side="left")
 
         ctk.CTkButton(
             top_row,
-            text="🗑️ 로컬 이력 초기화",
+            text="🗑️ 이력 초기화",
             font=self.fonts["small"],
-            width=120,
+            width=105,
             height=28,
             fg_color=COLORS["secondary"],
             hover_color=COLORS["danger"],
             command=self._on_clear_history,
-        ).pack(side="right")
+        ).pack(side="right", padx=(6, 0))
+
+        self.cat_filter_menu = ctk.CTkOptionMenu(
+            top_row,
+            values=list(CATEGORY_FILTER_OPTIONS.keys()),
+            font=self.fonts["small"],
+            width=125,
+            height=28,
+            command=self._on_filter_changed,
+        )
+        self.cat_filter_menu.set("전체 유형")
+        self.cat_filter_menu.pack(side="right", padx=4)
+
+        self.period_filter_menu = ctk.CTkOptionMenu(
+            top_row,
+            values=list(PERIOD_OPTIONS.keys()),
+            font=self.fonts["small"],
+            width=110,
+            height=28,
+            command=self._on_filter_changed,
+        )
+        self.period_filter_menu.set("최근 14일")
+        self.period_filter_menu.pack(side="right", padx=4)
 
         self.lbl_meta = ctk.CTkLabel(
             header,
-            text="누적 이슈: 0건  |  진단 기록: 0회  |  최근 기록: -",
+            text="필터 이슈: 0건  |  진단 기록: 0회  |  수리 기록: 0회  |  저장소: 로컬 SQLite DB",
             font=self.fonts["small"],
             text_color=COLORS["text_muted"],
         )
-        self.lbl_meta.pack(anchor="w", padx=14, pady=(0, 8))
+        self.lbl_meta.pack(anchor="w", padx=14, pady=(0, 6))
+
+        # 수리 전/후 크래시 빈도 비교 배너
+        comp_card = ctk.CTkFrame(
+            header,
+            fg_color=COLORS["card"],
+            corner_radius=8,
+            border_width=1,
+            border_color=COLORS["border"],
+        )
+        comp_card.pack(fill="x", padx=14, pady=(0, 10))
+
+        self.lbl_repair_comparison = ctk.CTkLabel(
+            comp_card,
+            text="⚖️ 수리 전/후 비교: 아직 완료된 소프트웨어 수리 기록이 없습니다.",
+            font=self.fonts["small"],
+            text_color=COLORS["text_secondary"],
+            justify="left",
+        )
+        self.lbl_repair_comparison.pack(anchor="w", padx=12, pady=7)
 
         # 2단 인포그래픽 차트 영역
         charts_grid = ctk.CTkFrame(self.parent, fg_color="transparent")
@@ -63,18 +123,19 @@ class HistoryTab:
         charts_grid.columnconfigure(0, weight=3)
         charts_grid.columnconfigure(1, weight=2)
 
-        # 좌측: 최근 14일 날짜별 발생 추이
+        # 좌측: 날짜별 발생 추이
         left_card = ctk.CTkFrame(charts_grid, fg_color=COLORS["surface"], corner_radius=10)
         left_card.grid(row=0, column=0, padx=(0, 6), sticky="nsew")
-        ctk.CTkLabel(
+        self.lbl_daily_title = ctk.CTkLabel(
             left_card,
             text="📅 최근 14일 날짜별 발생 추이",
             font=self.fonts["bold"],
             text_color=COLORS["text_primary"],
-        ).pack(anchor="w", padx=12, pady=(8, 4))
+        )
+        self.lbl_daily_title.pack(anchor="w", padx=12, pady=(8, 4))
         self.canvas_daily = tk.Canvas(
             left_card,
-            height=155,
+            height=150,
             bg=COLORS["card"],
             highlightthickness=0,
         )
@@ -92,7 +153,7 @@ class HistoryTab:
         ).pack(anchor="w", padx=12, pady=(8, 4))
         self.canvas_breakdown = tk.Canvas(
             right_card,
-            height=155,
+            height=150,
             bg=COLORS["card"],
             highlightthickness=0,
         )
@@ -102,31 +163,58 @@ class HistoryTab:
         # 하단 상세 타임라인
         ctk.CTkLabel(
             self.parent,
-            text="📜 누적 비정상 종료 및 블루스크린 상세 타임라인",
+            text="📜 필터링된 비정상 종료 및 블루스크린 상세 타임라인",
             font=self.fonts["bold"],
             text_color=COLORS["accent"],
-        ).pack(anchor="w", padx=16, pady=(8, 4))
+        ).pack(anchor="w", padx=16, pady=(6, 4))
 
         self.history_scroll = ctk.CTkScrollableFrame(self.parent, fg_color=COLORS["surface"], corner_radius=10)
         self.history_scroll.pack(fill="both", expand=True, padx=10, pady=(0, 6))
 
+    def _on_filter_changed(self, _value=None):
+        self._selected_days = PERIOD_OPTIONS.get(self.period_filter_menu.get(), 14)
+        self._selected_category = CATEGORY_FILTER_OPTIONS.get(self.cat_filter_menu.get(), None)
+        self.refresh()
+
     def _on_clear_history(self):
-        if messagebox.askyesno("이력 초기화", "로컬에 누적 저장된 진단 이력 JSON을 초기화할까요?"):
+        if messagebox.askyesno("이력 초기화", "로컬 SQLite DB에 누적 저장된 진단·수리 이력을 모두 초기화할까요?"):
             self.controller.clear_history()
             self.refresh()
 
     def refresh(self):
-        summary = self.controller.get_history_infographic(days=14)
+        summary = self.controller.get_history_infographic(
+            days=self._selected_days,
+            category=self._selected_category,
+        )
         self._last_summary = summary
+
+        period_lbl = self.period_filter_menu.get()
+        self.lbl_daily_title.configure(
+            text=f"📅 {period_lbl} 날짜별 발생 추이" if self._selected_days > 0 else "📅 최근 14일 날짜별 추이 (전체 필터 적용)"
+        )
 
         self.lbl_meta.configure(
             text=(
-                f"누적 이슈: {summary.get('total_events', 0)}건  |  "
+                f"조회 이슈: {summary.get('total_events', 0)}건 (전체 {summary.get('total_all_events', 0)}건)  |  "
                 f"진단 기록: {summary.get('total_snapshots', 0)}회  |  "
-                f"최근 기록: {summary.get('last_recorded_at', '-')}  |  "
-                f"저장 위치: 로컬 앱 데이터(Git 미추적)"
+                f"수리 이력: {summary.get('total_repairs', 0)}회  |  "
+                f"최근 기록: {summary.get('last_recorded_at', '-')}  |  SQLite(Git 미추적)"
             )
         )
+
+        comp = summary.get("repair_comparison") or {}
+        trend = comp.get("trend")
+        comp_color = (
+            COLORS["success_badge_fg"] if trend in ("IMPROVED", "STABLE")
+            else COLORS["danger_soft"] if trend == "WORSENED"
+            else COLORS["warning_text"] if trend == "UNCHANGED"
+            else COLORS["text_muted"]
+        )
+        self.lbl_repair_comparison.configure(
+            text=f"⚖️ 수리 전/후 7일 비교: {comp.get('summary_text', '비교 데이터 없음')}",
+            text_color=comp_color,
+        )
+
         self._redraw_charts()
         self._render_timeline(summary.get("events", []))
 
@@ -143,7 +231,7 @@ class HistoryTab:
         c = self.canvas_daily
         c.delete("all")
         w = max(c.winfo_width(), 420)
-        h = max(c.winfo_height(), 155)
+        h = max(c.winfo_height(), 150)
 
         if not daily_counts:
             c.create_text(w // 2, h // 2, text="표시할 날짜별 데이터가 없습니다.", fill=COLORS["text_muted"], font=("Malgun Gothic", 10))
@@ -155,12 +243,12 @@ class HistoryTab:
         max_val = max((cnt for _, cnt in daily_counts), default=0)
         scale_max = max(max_val, 1)
 
-        # 기준선
         c.create_line(pad_l, pad_t + chart_h, pad_l + chart_w, pad_t + chart_h, fill=COLORS["border"])
 
         n = len(daily_counts)
         slot_w = chart_w / n
-        bar_w = max(6, slot_w * 0.58)
+        bar_w = max(4, slot_w * 0.58)
+        label_step = 1 if n <= 7 else (2 if n <= 16 else 4)
 
         for idx, (label, cnt) in enumerate(daily_counts):
             cx = pad_l + idx * slot_w + slot_w / 2
@@ -176,18 +264,16 @@ class HistoryTab:
             if cnt > 0:
                 c.create_text(cx, y0 - 8, text=str(cnt), fill=COLORS["text_primary"], font=("Malgun Gothic", 8, "bold"))
 
-            if idx % 2 == 0 or idx == n - 1:
+            if idx % label_step == 0 or idx == n - 1:
                 c.create_text(cx, y1 + 12, text=label, fill=COLORS["text_muted"], font=("Malgun Gothic", 8))
 
     def _draw_breakdown_chart(self, period_counts: List[Tuple[str, int]], category_counts: Dict[str, int]):
         c = self.canvas_breakdown
         c.delete("all")
         w = max(c.winfo_width(), 300)
-        h = max(c.winfo_height(), 155)
 
-        # 상단: 시간대별 가로 막대 4개
         max_p = max((cnt for _, cnt in period_counts), default=0) or 1
-        y = 14
+        y = 12
         bar_left = 104
         bar_max_w = max(w - bar_left - 36, 60)
 
@@ -204,10 +290,9 @@ class HistoryTab:
                 outline="",
             )
             c.create_text(bar_left + bar_max_w + 8, y + 7, text=f"{cnt}건", anchor="w", fill=COLORS["text_muted"], font=("Malgun Gothic", 8))
-            y += 22
+            y += 21
 
-        # 하단: 원인 유형 스택 바
-        cat_y = y + 10
+        cat_y = y + 8
         total_cat = sum(category_counts.values())
         c.create_text(10, cat_y, text="원인 유형 비율", anchor="w", fill=COLORS["text_primary"], font=("Malgun Gothic", 8, "bold"))
 
@@ -215,7 +300,7 @@ class HistoryTab:
         full_w = max(w - 20, 100)
         if total_cat == 0:
             c.create_rectangle(10, bar_y0, 10 + full_w, bar_y1, fill=COLORS["surface"], outline="")
-            c.create_text(10 + full_w / 2, (bar_y0 + bar_y1) / 2, text="기록된 이슈 없음 (정상)", fill=COLORS["text_muted"], font=("Malgun Gothic", 8))
+            c.create_text(10 + full_w / 2, (bar_y0 + bar_y1) / 2, text="필터 조건에 해당하는 이슈 없음", fill=COLORS["text_muted"], font=("Malgun Gothic", 8))
             return
 
         cur_x = 10.0
@@ -239,7 +324,7 @@ class HistoryTab:
         if not timeline:
             ctk.CTkLabel(
                 self.history_scroll,
-                text="최근 기록된 비정상 종료 이벤트가 없습니다.",
+                text="선택한 기간·유형 조건에 해당하는 비정상 종료 이벤트가 없습니다.",
                 font=self.fonts["normal"],
                 text_color=COLORS["text_muted"],
             ).pack(pady=30)
@@ -293,6 +378,6 @@ class HistoryTab:
                 text=item.get("summary", ""),
                 font=self.fonts["normal"],
                 text_color=COLORS["text_muted"],
-                wraplength=820,
+                wraplength=880,
                 justify="left",
             ).pack(anchor="w", padx=12, pady=(2, 8))

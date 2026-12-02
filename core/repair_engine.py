@@ -9,6 +9,7 @@
 - 안전한 취소(.cancel 플래그) 및 실시간 진행률 스트리밍(@@PROGRESS) 지원.
 """
 
+import codecs
 import ctypes
 import locale
 import os
@@ -23,9 +24,40 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
+    from ctypes import wintypes
+except ImportError:  # pragma: no cover
+    wintypes = None  # type: ignore
+
+try:
     import winreg
 except ImportError:  # pragma: no cover (non-Windows)
     winreg = None  # type: ignore
+
+SEE_MASK_NOCLOSEPROCESS = 0x00000040
+WAIT_OBJECT_0 = 0x00000000
+
+
+if wintypes is not None:
+    class _SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIconOrMonitor", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+else:  # pragma: no cover
+    _SHELLEXECUTEINFOW = None  # type: ignore
 
 from core.data_loader import get_base_dir
 
@@ -184,6 +216,94 @@ def filter_progress_spam(line: str, state: Dict[str, Any]) -> Optional[str]:
     return cleaned
 
 
+def _launch_elevated_process(executable: str, params: str, work_dir: str, show_cmd: int = 0) -> Tuple[bool, Optional[int]]:
+    """
+    ShellExecuteExW(SEE_MASK_NOCLOSEPROCESS)로 단발성 승격 프로세스를 실행하고
+    종료 감시용 프로세스 핸들을 반환합니다.
+    """
+    if _SHELLEXECUTEINFOW is not None and hasattr(ctypes, "windll"):
+        sei = _SHELLEXECUTEINFOW()
+        sei.cbSize = ctypes.sizeof(_SHELLEXECUTEINFOW)
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS
+        sei.hwnd = None
+        sei.lpVerb = "runas"
+        sei.lpFile = executable
+        sei.lpParameters = params
+        sei.lpDirectory = work_dir
+        sei.nShow = show_cmd
+        ok = bool(ctypes.windll.shell32.ShellExecuteExW(ctypes.byref(sei)))
+        if not ok:
+            return False, None
+        return True, int(sei.hProcess) if sei.hProcess else None
+
+    ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", executable, params, work_dir, show_cmd)
+    return (ret > 32), None
+
+
+def _is_process_exited(h_process: Optional[int]) -> bool:
+    if not h_process or not hasattr(ctypes, "windll"):
+        return False
+    try:
+        return ctypes.windll.kernel32.WaitForSingleObject(wintypes.HANDLE(h_process), 0) == WAIT_OBJECT_0
+    except Exception:
+        return False
+
+
+def _close_process_handle(h_process: Optional[int]) -> None:
+    if not h_process or not hasattr(ctypes, "windll"):
+        return
+    try:
+        ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(h_process))
+    except Exception:
+        pass
+
+
+def _drain_log_file(
+    log_path: Path,
+    state: Dict[str, Any],
+    log_callback: Optional[Callable[[str], None]],
+    progress_callback: Optional[Callable[[float, str], None]],
+    flush_partial: bool = False,
+) -> bool:
+    """
+    바이너리 바이트 오프셋 + UTF-8 증분 디코더로 로그 파일을 안전하게 증분 읽기합니다.
+    한글(3바이트 UTF-8) 경계나 줄바꿈 경계에서도 문자가 깨지지 않습니다.
+    """
+    had_activity = False
+    if log_path.is_file():
+        with log_path.open("rb") as f:
+            f.seek(state["byte_offset"])
+            raw_chunk = f.read()
+            if raw_chunk:
+                state["byte_offset"] += len(raw_chunk)
+                had_activity = True
+                decoded = state["decoder"].decode(raw_chunk, final=flush_partial)
+                state["buffer"] += decoded
+    elif flush_partial:
+        state["buffer"] += state["decoder"].decode(b"", final=True)
+
+    lines: List[str] = []
+    buf = state["buffer"]
+    if "\n" in buf:
+        parts = buf.split("\n")
+        lines.extend(parts[:-1])
+        state["buffer"] = parts[-1]
+    if flush_partial and state["buffer"]:
+        lines.append(state["buffer"])
+        state["buffer"] = ""
+
+    for raw_line in lines:
+        cleaned = raw_line.rstrip("\r")
+        parsed = parse_progress_line(cleaned)
+        if parsed is not None:
+            if progress_callback:
+                progress_callback(parsed[0], parsed[1])
+        elif cleaned.strip() and log_callback:
+            log_callback(cleaned)
+
+    return had_activity
+
+
 def run_elevated_task_isolated(
     task_id: str,
     log_callback: Optional[Callable[[str], None]] = None,
@@ -195,8 +315,9 @@ def run_elevated_task_isolated(
     """
     메인 프로세스 전체를 승격하지 않고, 화이트리스트에 등록된 단일 수리 작업만
     별도 관리자 권한 워커 프로세스로 실행한 뒤 로그/진행률을 실시간 수신합니다.
-    - 활동 기반 타임아웃(무응답 15분 / 전체 최대 60분)으로 장시간 DISM/SFC 실행 시 조기 실패 방지
-    - cancel_event 설정 시 .cancel 플래그 파일을 생성해 워커가 안전하게 자체 중단하도록 지원
+    - ShellExecuteExW로 워커 프로세스 핸들을 감시해 비정상 종료 시 15분 대기 없이 즉시 감지
+    - 바이너리 오프셋 + UTF-8 증분 디코더 + 종료 시 최종 로그 드레인으로 누락/깨짐 방지
+    - 활동 기반 타임아웃(무응답 15분 / 전체 최대 60분) 및 .cancel 안전 중단 지원
     """
     if task_id not in ALLOWED_REPAIR_TASKS:
         if log_callback:
@@ -208,23 +329,22 @@ def run_elevated_task_isolated(
     log_path = Path(tmp_name)
     done_marker = log_path.with_suffix(".done")
     cancel_marker = log_path.with_suffix(".cancel")
+    h_process: Optional[int] = None
+
+    read_state: Dict[str, Any] = {
+        "byte_offset": 0,
+        "decoder": codecs.getincrementaldecoder("utf-8")(errors="replace"),
+        "buffer": "",
+    }
 
     try:
         executable, params, work_dir = build_elevated_worker_launch_spec(task_id, log_path)
-        ret = ctypes.windll.shell32.ShellExecuteW(
-            None,
-            "runas",
-            executable,
-            params,
-            work_dir,
-            0,  # SW_HIDE
-        )
-        if ret <= 32:
+        launched, h_process = _launch_elevated_process(executable, params, work_dir, show_cmd=0)
+        if not launched:
             if log_callback:
                 log_callback("⚠ 관리자 권한 승격이 취소되었거나 실행에 실패했습니다.")
             return False
 
-        read_offset = 0
         now = time.monotonic()
         start_time = now
         last_activity = now
@@ -242,24 +362,24 @@ def run_elevated_task_isolated(
                 if log_callback:
                     log_callback("⏹ 중단 신호를 수리 워커에 전달했습니다. 안전하게 정리 중...")
 
-            if log_path.is_file():
-                with log_path.open("r", encoding="utf-8", errors="replace") as f:
-                    f.seek(read_offset)
-                    chunk = f.read()
-                    if chunk:
-                        read_offset = f.tell()
-                        last_activity = now
-                        for raw_line in chunk.splitlines():
-                            parsed = parse_progress_line(raw_line)
-                            if parsed is not None:
-                                if progress_callback:
-                                    progress_callback(parsed[0], parsed[1])
-                            elif raw_line.strip() and log_callback:
-                                log_callback(raw_line)
+            if _drain_log_file(log_path, read_state, log_callback, progress_callback, flush_partial=False):
+                last_activity = now
 
             if done_marker.is_file():
+                # 워커 종료 직전에 기록된 잔여 로그/진행률을 끝까지 읽고 반환
+                _drain_log_file(log_path, read_state, log_callback, progress_callback, flush_partial=True)
                 status_text = done_marker.read_text(encoding="utf-8", errors="replace").strip()
                 return status_text == "OK"
+
+            if _is_process_exited(h_process):
+                time.sleep(0.15)
+                _drain_log_file(log_path, read_state, log_callback, progress_callback, flush_partial=True)
+                if done_marker.is_file():
+                    status_text = done_marker.read_text(encoding="utf-8", errors="replace").strip()
+                    return status_text == "OK"
+                if log_callback:
+                    log_callback("⚠ 수리 워커 프로세스가 완료 신호 없이 종료되었습니다.")
+                return False
 
             if (now - last_activity) > idle_timeout_sec:
                 if log_callback:
@@ -273,7 +393,8 @@ def run_elevated_task_isolated(
 
             time.sleep(0.35)
     finally:
-        for p in (log_path, done_marker, cancel_marker):
+        _close_process_handle(h_process)
+        for p in (log_path, done_marker, cancel_marker, done_marker.with_suffix(".done.tmp")):
             try:
                 if p.is_file():
                     p.unlink()
@@ -299,6 +420,10 @@ class SoftwareRepairEngine:
             return True
         return False
 
+    def reset_cancel(self) -> None:
+        """새 수리 작업을 시작하기 전에 이전 취소 상태를 초기화합니다."""
+        self._cancel_requested = False
+
     def cancel(self):
         """실행 중인 수리 작업과 활성 서브프로세스를 즉시 중단합니다."""
         self._cancel_requested = True
@@ -323,6 +448,22 @@ class SoftwareRepairEngine:
     def _preferred_encoding() -> str:
         return locale.getpreferredencoding(False) or "utf-8"
 
+    @staticmethod
+    def _decode_console_line(raw_line: bytes, preferred_encoding: str) -> str:
+        """
+        sfc.exe 파이프 출력(UTF-16LE, NUL 바이트 포함)과 일반 콘솔 출력(cp949/utf-8)을
+        자동 판별하여 한글 깨짐 없이 디코딩합니다.
+        """
+        if b"\x00" in raw_line:
+            trimmed = raw_line
+            if len(trimmed) % 2 == 1:
+                trimmed = trimmed + b"\x00"
+            try:
+                return trimmed.decode("utf-16-le", errors="replace").replace("\x00", "")
+            except Exception:
+                return raw_line.replace(b"\x00", b"").decode(preferred_encoding, errors="replace")
+        return raw_line.decode(preferred_encoding, errors="replace")
+
     def run_command_stream(
         self,
         command_list: List[str],
@@ -332,20 +473,18 @@ class SoftwareRepairEngine:
         if log_callback:
             log_callback(f"[실행 명령] {' '.join(command_list)}")
 
+        preferred_enc = self._preferred_encoding()
         process = subprocess.Popen(
             command_list,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL,
-            text=True,
-            encoding=self._preferred_encoding(),
-            errors="replace",
             startupinfo=self._hidden_startupinfo(),
         )
         with self._lock:
             self._current_process = process
 
-        # 취소 플래그 감시 스레드 (stdout.readline() 블로킹 중에도 즉시 중단 가능)
+        # 취소 플래그 감시 스레드 (stdout 블로킹 중에도 즉시 중단 가능)
         stop_watcher = threading.Event()
 
         def _watch_cancel():
@@ -364,6 +503,7 @@ class SoftwareRepairEngine:
         filter_state: Dict[str, Any] = {}
         try:
             assert process.stdout is not None
+            raw_buf = b""
             while True:
                 if self.is_cancel_requested():
                     if process.poll() is None:
@@ -372,15 +512,43 @@ class SoftwareRepairEngine:
                         log_callback("[작업 중단] 사용자 요청에 의해 작업이 취소되었습니다.")
                     return -1
 
-                line = process.stdout.readline()
-                if not line and process.poll() is not None:
+                chunk = process.stdout.read(256)
+                if not chunk:
+                    if raw_buf:
+                        decoded = self._decode_console_line(raw_buf, preferred_enc)
+                        for part in re.split(r"[\r\n]+", decoded):
+                            filtered = filter_progress_spam(part, filter_state)
+                            if filtered and log_callback:
+                                log_callback(filtered)
                     break
-                if line:
-                    filtered = filter_progress_spam(line, filter_state)
-                    if filtered and log_callback:
-                        log_callback(filtered)
 
-            return process.poll() or 0
+                raw_buf += chunk
+                # UTF-16LE 스트림이면 2바이트 경계를 유지하며 줄바꿈(\r 또는 \n) 기준으로 분리
+                if b"\x00" in raw_buf:
+                    if len(raw_buf) % 2 == 1:
+                        continue
+                    text_chunk = self._decode_console_line(raw_buf, preferred_enc)
+                    if "\n" in text_chunk or "\r" in text_chunk:
+                        parts = re.split(r"[\r\n]+", text_chunk)
+                        tail = parts.pop()
+                        raw_buf = tail.encode("utf-16-le") if tail else b""
+                        for part in parts:
+                            filtered = filter_progress_spam(part, filter_state)
+                            if filtered and log_callback:
+                                log_callback(filtered)
+                else:
+                    if b"\n" in raw_buf or b"\r" in raw_buf:
+                        parts_b = re.split(rb"[\r\n]+", raw_buf)
+                        raw_buf = parts_b.pop()
+                        for pb in parts_b:
+                            if not pb:
+                                continue
+                            decoded = self._decode_console_line(pb, preferred_enc)
+                            filtered = filter_progress_spam(decoded, filter_state)
+                            if filtered and log_callback:
+                                log_callback(filtered)
+
+            return process.wait()
         finally:
             stop_watcher.set()
             with self._lock:
@@ -594,9 +762,27 @@ class SoftwareRepairEngine:
             return False
 
     def schedule_memory_diagnostic(self, log_callback: Optional[Callable[[str], None]] = None) -> bool:
+        """
+        Windows 메모리 진단 도구(mdsched.exe)를 실행합니다.
+        mdsched.exe는 관리자 권한(UAC)이 필요하므로 일반 권한 프로세스에서도
+        WinError 740 없이 정상 실행되도록 ShellExecuteW('runas')를 사용합니다.
+        """
         if log_callback:
             log_callback("\n[메모리 진단] Windows 메모리 진단 도구(mdsched.exe)를 실행합니다.")
         try:
+            if is_admin():
+                subprocess.Popen(["mdsched.exe"])
+                return True
+            if hasattr(ctypes, "windll"):
+                ret = ctypes.windll.shell32.ShellExecuteW(None, "runas", "mdsched.exe", None, None, 1)
+                if ret > 32:
+                    return True
+                if log_callback:
+                    log_callback("⚠ 메모리 진단 도구 실행이 취소되었거나 UAC 승인이 거부되었습니다.")
+                return False
+            if hasattr(os, "startfile"):
+                os.startfile("mdsched.exe")  # type: ignore[attr-defined]
+                return True
             subprocess.Popen(["mdsched.exe"])
             return True
         except Exception as e:
@@ -611,6 +797,9 @@ class SoftwareRepairEngine:
         progress_callback: Optional[Callable[[float, str], None]] = None,
     ) -> bool:
         """화이트리스트에 등록된 수리 작업을 동기 실행합니다."""
+        # 이전 취소 상태를 초기화(.cancel 파일이 이미 존재하는 외부 취소 요청은 유지)
+        if self._cancel_file is None or not self._cancel_file.is_file():
+            self.reset_cancel()
         if task_id == "disable_fast_startup":
             return self.disable_fast_startup(log_callback)
         if task_id == "enable_fast_startup":

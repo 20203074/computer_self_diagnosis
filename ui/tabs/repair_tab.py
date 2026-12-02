@@ -195,7 +195,7 @@ class RepairTab:
 
         def _on_done(success: bool):
             self._set_controls_enabled(True)
-            if task_id in ("disable_fast_startup", "enable_fast_startup") and success:
+            if success:
                 self.on_rescan_needed()
             if task_id == "full_repair":
                 if success:

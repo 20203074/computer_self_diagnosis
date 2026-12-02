@@ -2,13 +2,15 @@
 """
 진단 보고서 생성기 (Report Generator)
 - 텍스트/HTML 문자열 생성과 파일 저장을 분리해 미리보기 시 불필요한 디스크 I/O 제거
-- HTML 출력 시 모든 동적 필드에 html.escape 적용 (XSS 및 마크업 깨짐 방지)
+- HTML 출력 시 모든 동적 필드에 html.escape 적용 및 HTTPS 공식 링크만 href로 렌더링 (XSS 방지)
+- 시스템 사양, 실시간 온도·전압 센서, 미니덤프 cdb 스택 분석, 드라이버 구버전 경고 및 제조사 공식 링크 포함
 """
 
 from datetime import datetime
 import html
-from typing import Any, Dict
+from typing import Any, Dict, List
 
+from core.driver_advisor import is_safe_https_url
 from core.hardware_advisor import get_hardware_advice
 
 
@@ -53,6 +55,27 @@ class ReportGenerator:
                 "",
             ])
 
+        sensors = analysis.get("sensors") or {}
+        if sensors:
+            lines.append("[0-1. 실시간 온도 · 전압 · 전력 센서]")
+            if sensors.get("available"):
+                lines.append(f" - 연동 소스: {', '.join(sensors.get('sources') or [])}")
+                if sensors.get("cpu_temp_c") is not None:
+                    lines.append(f" - CPU 온도: {sensors['cpu_temp_c']} °C")
+                if sensors.get("gpu_temp_c") is not None:
+                    p_txt = f" / 소비전력 {sensors['gpu_power_w']} W" if sensors.get("gpu_power_w") is not None else ""
+                    f_txt = f" / 팬 {sensors['gpu_fan_pct']}%" if sensors.get("gpu_fan_pct") is not None else ""
+                    lines.append(f" - GPU 온도: {sensors['gpu_temp_c']} °C{p_txt}{f_txt}")
+                if sensors.get("storage_temp_c") is not None:
+                    lines.append(f" - SSD 온도: {sensors['storage_temp_c']} °C")
+                for v in sensors.get("voltages", [])[:6]:
+                    lines.append(f" - 전압({v.get('name')}): {v.get('value_v')} V [{v.get('status', 'OK')}]")
+                for w in sensors.get("warnings", []):
+                    lines.append(f" * [경고] {w.get('message')}")
+            else:
+                lines.append(f" - {sensors.get('guidance', '센서 정보 없음')}")
+            lines.append("")
+
         lines.extend([
             "[1. 최근 종료/크래시 통계]",
             f" - 최근 24시간 이내 예기치 못한 종료: {stats.get('crashes_24h', 0)} 회",
@@ -78,6 +101,37 @@ class ReportGenerator:
                 if latest.get("driver_info"):
                     lines.append(f"   -> 드라이버 설명: {latest['driver_info'].get('name', '')}")
             lines.append(f" - 세부 설명: {latest.get('summary')}")
+            lines.append("")
+
+        dmp = analysis.get("minidump_analysis")
+        if dmp:
+            lines.append("[3-1. 미니덤프(.dmp) 구조적 헤더 및 스택 트레이스 분석]")
+            lines.append(f" - 분석 상태: {dmp.get('status_message', '-')}")
+            hdr = dmp.get("header") or {}
+            if hdr:
+                lines.append(
+                    f" - 헤더 정보: {hdr.get('name')} | {hdr.get('architecture')} | "
+                    f"Code {hdr.get('bugcheck_code_hex')} | OS Build {hdr.get('os_build')}"
+                )
+            deep = dmp.get("deep_analysis") or {}
+            if deep.get("failure_bucket_id"):
+                lines.append(f" - Failure Bucket: {deep['failure_bucket_id']}")
+            if deep.get("process_name"):
+                lines.append(f" - 충돌 프로세스: {deep['process_name']}")
+            for fr in (dmp.get("stack_frames") or [])[:8]:
+                lines.append(f"   {fr}")
+            lines.append("")
+
+        driver_audit = analysis.get("driver_audit") or {}
+        if driver_audit.get("warnings") or driver_audit.get("official_links"):
+            lines.append("[3-2. 드라이버 버전 점검 및 공식 제조사 지원 링크]")
+            for dw in driver_audit.get("warnings", []):
+                lines.append(
+                    f" - [{dw.get('severity')}] {dw.get('device_name')} "
+                    f"(v{dw.get('display_version')}, {dw.get('driver_date')}): {dw.get('reason')}"
+                )
+            for lk in driver_audit.get("official_links", []):
+                lines.append(f" - {lk.get('name')}: {lk.get('url')} ({lk.get('reason')})")
             lines.append("")
 
         if analysis.get("is_hardware_fault"):
@@ -139,6 +193,7 @@ class ReportGenerator:
             cat_badge = (
                 '<span class="badge badge-hw">하드웨어</span>' if cat == "HARDWARE"
                 else '<span class="badge badge-sw">소프트웨어</span>' if cat == "SOFTWARE"
+                else '<span class="badge badge-user">사용자 강제종료</span>' if cat == "USER_ACTION"
                 else '<span class="badge badge-complex">복합</span>'
             )
             timeline_rows.append(
@@ -179,6 +234,82 @@ class ReportGenerator:
             </ul>
         </div>"""
 
+        sensors = analysis.get("sensors") or {}
+        sensors_html = ""
+        if sensors:
+            s_items: List[str] = []
+            if sensors.get("available"):
+                s_items.append(f"<li><strong>연동 소스:</strong> {_esc(', '.join(sensors.get('sources') or []))}</li>")
+                if sensors.get("cpu_temp_c") is not None:
+                    s_items.append(f"<li><strong>CPU 온도:</strong> {_esc(sensors['cpu_temp_c'])} °C</li>")
+                if sensors.get("gpu_temp_c") is not None:
+                    extra = f" / 소비전력 {sensors['gpu_power_w']} W" if sensors.get("gpu_power_w") is not None else ""
+                    s_items.append(f"<li><strong>GPU 온도:</strong> {_esc(sensors['gpu_temp_c'])} °C{_esc(extra)}</li>")
+                if sensors.get("storage_temp_c") is not None:
+                    s_items.append(f"<li><strong>SSD 온도:</strong> {_esc(sensors['storage_temp_c'])} °C</li>")
+                for v in sensors.get("voltages", [])[:6]:
+                    s_items.append(f"<li><strong>전압({_esc(v.get('name'))}):</strong> {_esc(v.get('value_v'))} V [{_esc(v.get('status', 'OK'))}]</li>")
+                for w in sensors.get("warnings", []):
+                    s_items.append(f"<li style='color:#f87171;'><strong>[경고]</strong> {_esc(w.get('message'))}</li>")
+            else:
+                s_items.append(f"<li>{_esc(sensors.get('guidance', '실시간 센서 정보 없음'))}</li>")
+            sensors_html = f"""
+        <div class="card">
+            <h3 style="margin-top:0; color:#38bdf8;">🌡️ 실시간 온도 · 전압 센서</h3>
+            <ul>{"".join(s_items)}</ul>
+        </div>"""
+
+        dmp = analysis.get("minidump_analysis")
+        dmp_html = ""
+        if dmp:
+            frames = dmp.get("stack_frames") or []
+            frames_pre = (
+                f"<pre style='background:#020617;padding:10px;border-radius:6px;overflow-x:auto;font-size:12px;'>"
+                f"{_esc(chr(10).join(frames[:8]))}</pre>"
+                if frames
+                else ""
+            )
+            dmp_html = f"""
+        <div class="card">
+            <h3 style="margin-top:0; color:#38bdf8;">🧪 미니덤프(.dmp) 심층 분석</h3>
+            <p>{_esc(dmp.get('status_message', '-'))}</p>
+            {frames_pre}
+        </div>"""
+
+        driver_audit = analysis.get("driver_audit") or {}
+        driver_html = ""
+        if driver_audit.get("warnings") or driver_audit.get("official_links"):
+            dw_items = "".join(
+                f"<li><strong>[{_esc(w.get('severity'))}] {_esc(w.get('device_name'))}</strong> "
+                f"(v{_esc(w.get('display_version'))}, {_esc(w.get('driver_date'))}) — {_esc(w.get('reason'))}</li>"
+                for w in driver_audit.get("warnings", [])
+            )
+            lk_items = "".join(
+                f"<li><a href=\"{_esc(lk.get('url'))}\" target=\"_blank\" rel=\"noopener noreferrer\" style=\"color:#38bdf8;\">"
+                f"{_esc(lk.get('name'))}</a> — {_esc(lk.get('reason'))}</li>"
+                for lk in driver_audit.get("official_links", [])
+                if is_safe_https_url(str(lk.get("url") or ""))
+            )
+            driver_html = f"""
+        <div class="card">
+            <h3 style="margin-top:0; color:#fbbf24;">🔌 드라이버 구버전 점검 및 공식 제조사 지원 링크</h3>
+            {"<ul>" + dw_items + "</ul>" if dw_items else ""}
+            {"<h4>공식 지원 및 다운로드 페이지</h4><ul>" + lk_items + "</ul>" if lk_items else ""}
+        </div>"""
+
+        hw_card_html = ""
+        if analysis.get("is_hardware_fault"):
+            hw_card_html = f"""
+        <div class="card">
+            <h3 style="margin-top:0; color:#f87171;">🛠 하드웨어 부품 점검 및 교체 안내</h3>
+            <p><strong>의심 부품:</strong> {_esc(hw_info.get('component_name'))} ({_esc(hw_info.get('difficulty'))})</p>
+            <p><strong>발생 원인:</strong> {why_html}</p>
+            <h4>돈 쓰기 전 자가 점검 체크리스트:</h4>
+            <ul>{pre_check_html}</ul>
+            <h4>교체 부품 추천 기준:</h4>
+            <ul>{specs_html}</ul>
+        </div>"""
+
         return f"""<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -186,12 +317,13 @@ class ReportGenerator:
     <title>PC 꺼짐 정밀 진단 보고서</title>
     <style>
         body {{ font-family: 'Segoe UI', Malgun Gothic, sans-serif; background-color: #0f172a; color: #f8fafc; margin: 0; padding: 24px; }}
-        .container {{ max-width: 900px; margin: 0 auto; background: #1e293b; border-radius: 12px; padding: 32px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }}
+        .container {{ max-width: 920px; margin: 0 auto; background: #1e293b; border-radius: 12px; padding: 32px; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }}
         h1 {{ color: #38bdf8; margin-top: 0; font-size: 24px; border-bottom: 2px solid #334155; padding-bottom: 12px; }}
         .card {{ background: #0f172a; border-radius: 8px; padding: 18px; margin-bottom: 20px; border: 1px solid #334155; }}
         .badge {{ padding: 4px 10px; border-radius: 12px; font-size: 12px; font-weight: bold; }}
         .badge-hw {{ background: #ef4444; color: white; }}
         .badge-sw {{ background: #3b82f6; color: white; }}
+        .badge-user {{ background: #64748b; color: white; }}
         .badge-complex {{ background: #f59e0b; color: white; }}
         .stats-grid {{ display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 20px; }}
         .stat-box {{ background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 14px; text-align: center; }}
@@ -232,16 +364,10 @@ class ReportGenerator:
             <ul>{ev_html}</ul>
         </div>
         {sys_info_html}
-
-        <div class="card">
-            <h3 style="margin-top:0; color:#f87171;">🛠 하드웨어 부품 점검 및 교체 안내</h3>
-            <p><strong>의심 부품:</strong> {_esc(hw_info.get('component_name'))} ({_esc(hw_info.get('difficulty'))})</p>
-            <p><strong>발생 원인:</strong> {why_html}</p>
-            <h4>돈 쓰기 전 자가 점검 체크리스트:</h4>
-            <ul>{pre_check_html}</ul>
-            <h4>교체 부품 추천 기준:</h4>
-            <ul>{specs_html}</ul>
-        </div>
+        {sensors_html}
+        {dmp_html}
+        {driver_html}
+        {hw_card_html}
 
         <div class="card">
             <h3 style="margin-top:0; color:#38bdf8;">📋 최근 비정상 꺼짐 내역</h3>

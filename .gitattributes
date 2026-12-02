@@ -1,0 +1,2 @@
+# Ensure rules JSON files and manifest keep identical LF bytes across Windows/Linux/GitHub Raw for SHA-256 verification
+data/*.json text eol=lf
