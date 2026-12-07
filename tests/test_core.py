@@ -153,6 +153,93 @@ class TestJsonDataAndSecurity(unittest.TestCase):
         self.assertEqual(result["verdict"], "HARDWARE")
         self.assertEqual(result["primary_component"], "CPU_OR_MAINBOARD")
 
+    def test_corrected_whea_and_old_drivers_do_not_raise_hardware_alarm(self):
+        """복구된 WHEA와 구버전 드라이버만으로는 빨간 하드웨어 결함 판정이 나면 안 된다."""
+        analyzer = SystemShutdownAnalyzer()
+        analyzer.raw_data = {
+            "KernelPower": [],
+            "UnexpectedShutdowns": [],
+            "BugChecks": [],
+            "WheaErrors": [
+                {
+                    "Time": "2026-11-24 14:14:00",
+                    "Id": 17,
+                    "Message": "A corrected hardware error has occurred. Component: PCI Express Root Port",
+                }
+            ],
+            "ThermalEvents": [],
+            "Disks": [{"FriendlyName": "SSD", "HealthStatus": "Healthy"}],
+            "Minidumps": [],
+            "FastStartup": 0,
+            "InstalledDrivers": [
+                {
+                    "DeviceClass": "DISPLAY",
+                    "DeviceName": "AMD Radeon(TM) Graphics",
+                    "Manufacturer": "AMD",
+                    "DriverVersion": "31.0.12029.10015",
+                    "DriverDate": "2022-11-30",
+                }
+            ],
+            "SystemInfo": {},
+            "Sensors": {},
+        }
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertEqual(result["verdict"], "NOTICE")
+        self.assertFalse(result["is_hardware_fault"])
+        self.assertNotEqual(result["confidence"], "높음")
+        self.assertTrue(any("복구된 오류" in line for line in result["evidence_list"]))
+        self.assertFalse(any("치명적" in line for line in result["evidence_list"]))
+        self.assertFalse(result["incident_names"]["present"])
+
+    def test_incident_names_come_only_from_the_shutdown_record(self):
+        """프로세스와 드라이버 이름은 이번 꺼짐 기록에서만 가져온다."""
+        analyzer = SystemShutdownAnalyzer()
+        analyzer.raw_data = {
+            "KernelPower": [
+                {"Time": "2026-12-01 10:00:00", "BugcheckCode": "278", "PowerButtonTimestamp": "0"}
+            ],
+            "UnexpectedShutdowns": [],
+            "BugChecks": [
+                {"Time": "2026-12-01 10:00:20", "Message": "Faulting module: nvlddmkm.sys"}
+            ],
+            "WheaErrors": [],
+            "ThermalEvents": [],
+            "Disks": [],
+            "Minidumps": [],
+            "FastStartup": 0,
+            "InstalledDrivers": [],
+            "SystemInfo": {},
+            "Sensors": {},
+        }
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        incident = result["incident_names"]
+        self.assertTrue(incident["present"])
+        self.assertEqual(incident["faulting_driver"], "nvlddmkm.sys")
+        self.assertIn("NVIDIA", incident["driver_product"])
+        self.assertIsNone(incident["process_name"])
+
+        named = analyzer._build_incident_names(
+            latest_event=result["latest_event"],
+            minidump_analysis={
+                "header": {"bugcheck_code_hex": "0x00000116"},
+                "deep_analysis": {"process_name": "Cyberpunk2077.exe", "faulting_driver": "nvlddmkm.sys"},
+                "faulting_driver": "nvlddmkm.sys",
+            },
+            unexp_list=[],
+            known_drivers=load_known_drivers(),
+        )
+        self.assertEqual(named["process_name"], "Cyberpunk2077.exe")
+        self.assertEqual(SystemShutdownAnalyzer._lookup_driver_service("../evil"), {})
+
+        text = ReportGenerator.build_text_report(result)
+        self.assertIn("이번 꺼짐에 남은 이름", text)
+        self.assertIn("nvlddmkm.sys", text)
+        self.assertNotIn("Cyberpunk2077.exe", text)
+
+        html_out = ReportGenerator.build_html_report({"incident_names": named, "evidence_list": [], "statistics": {}, "events_timeline": []})
+        self.assertIn("Cyberpunk2077.exe", html_out)
+        self.assertIn("이번 꺼짐에 남은 이름", html_out)
+
     def test_analyzer_thermal_query_excludes_boot_event_125(self):
         """회귀 테스트: 정상 부팅 정보 로그 Event ID 125가 과열 셧다운 필터에 포함되지 않아야 함."""
         src = (Path(__file__).resolve().parent.parent / "core" / "analyzer.py").read_text(encoding="utf-8")

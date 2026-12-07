@@ -76,6 +76,20 @@ def run_cli_diagnosis(
             print(f" - 원인 드라이버: {latest.get('faulting_driver')}")
         print(f" - 요약: {latest.get('summary')}")
 
+    incident = res.get("incident_names") or {}
+    if incident.get("present"):
+        print("\n[이번 꺼짐에 남은 이름]")
+        if incident.get("process_name"):
+            print(f" - 프로세스: {incident.get('process_name')} (미니덤프)")
+        else:
+            print(" - 프로세스: 이 기록에는 없습니다")
+        if incident.get("faulting_driver"):
+            print(f" - 원인 드라이버: {incident.get('faulting_driver')}")
+            installed = incident.get("service_display_name") or incident.get("driver_product")
+            print(f" - 이 드라이버 제품: {installed or '서비스 이름을 찾지 못했습니다'}")
+        else:
+            print(" - 원인 드라이버: 이 기록에는 없습니다")
+
     if res.get("is_hardware_fault"):
         hw = get_hardware_advice(res.get("primary_component", "PSU_OR_POWER"))
         print("\n[하드웨어 교체 가이드]")

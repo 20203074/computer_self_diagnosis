@@ -103,6 +103,24 @@ class ReportGenerator:
             lines.append(f" - 세부 설명: {latest.get('summary')}")
             lines.append("")
 
+        incident = analysis.get("incident_names") or {}
+        if incident.get("present"):
+            lines.append("[3-0. 이번 꺼짐에 남은 이름]")
+            if incident.get("process_name"):
+                lines.append(f" - 프로세스: {incident.get('process_name')} (미니덤프)")
+            else:
+                lines.append(" - 프로세스: 이 기록에는 없습니다")
+            if incident.get("faulting_driver"):
+                lines.append(f" - 원인 드라이버: {incident.get('faulting_driver')}")
+                installed = incident.get("service_display_name") or incident.get("driver_product")
+                if installed:
+                    lines.append(f" - 이 드라이버 제품: {installed}")
+                else:
+                    lines.append(" - 이 드라이버 제품: 서비스 이름을 찾지 못했습니다")
+            else:
+                lines.append(" - 원인 드라이버: 이 기록에는 없습니다")
+            lines.append("")
+
         dmp = analysis.get("minidump_analysis")
         if dmp:
             lines.append("[3-1. 미니덤프(.dmp) 구조적 헤더 및 스택 트레이스 분석]")
@@ -186,6 +204,31 @@ class ReportGenerator:
         hw_info = get_hardware_advice(analysis.get("primary_component", "PSU_OR_POWER"))
 
         ev_html = "".join(f"<li>{_esc(ev)}</li>" for ev in analysis.get("evidence_list", []))
+
+        incident = analysis.get("incident_names") or {}
+        incident_html = ""
+        if incident.get("present"):
+            process_line = (
+                f"프로세스: {_esc(incident.get('process_name'))} (미니덤프)"
+                if incident.get("process_name")
+                else "프로세스: 이 기록에는 없습니다"
+            )
+            if incident.get("faulting_driver"):
+                installed = incident.get("service_display_name") or incident.get("driver_product")
+                product_line = (
+                    f"이 드라이버 제품: {_esc(installed)}"
+                    if installed
+                    else "이 드라이버 제품: 서비스 이름을 찾지 못했습니다"
+                )
+                driver_line = f"원인 드라이버: {_esc(incident.get('faulting_driver'))}<br>{product_line}"
+            else:
+                driver_line = "원인 드라이버: 이 기록에는 없습니다"
+            incident_html = f"""
+        <div class="card">
+            <h3 style="margin-top:0; color:#cbd5e1;">이번 꺼짐에 남은 이름</h3>
+            <p style="margin:4px 0;">{process_line}</p>
+            <p style="margin:4px 0;">{driver_line}</p>
+        </div>"""
 
         timeline_rows = []
         for ev in analysis.get("events_timeline", [])[:10]:
@@ -343,6 +386,7 @@ class ReportGenerator:
             <h2 style="margin:0 0 8px 0; font-size: 18px; color: #f1f5f9;">진단 결과: {_esc(analysis.get('verdict_title'))}</h2>
             <p style="margin:4px 0; color:#cbd5e1;">판정 분류: <strong>{_esc(analysis.get('verdict'))}</strong> | 신뢰도: <strong>{_esc(analysis.get('confidence'))}</strong> | 핵심 원인 부품: <strong>{_esc(analysis.get('primary_component'))}</strong></p>
         </div>
+        {incident_html}
 
         <div class="stats-grid">
             <div class="stat-box">

@@ -84,6 +84,16 @@ class DiagnosisTab:
         )
         self.lbl_v_desc.pack(anchor="w", pady=(0, 3))
 
+        self.lbl_incident = ctk.CTkLabel(
+            v_inner,
+            text="",
+            font=self.fonts["normal"],
+            text_color=COLORS["text_secondary"],
+            wraplength=920,
+            justify="left",
+        )
+        self.lbl_incident.pack(anchor="w", pady=(0, 3))
+
         # 시스템 사양 요약 바
         self.lbl_sys_specs = ctk.CTkLabel(
             v_inner,
@@ -176,6 +186,28 @@ class DiagnosisTab:
             command=on_go_repair,
         ).pack(side="left")
 
+    @staticmethod
+    def _format_incident_names(incident: dict) -> str:
+        """꺼짐 기록에 남은 이름만 보여 줍니다. 기록이 없으면 빈 문자열입니다."""
+        if not incident.get("present"):
+            return ""
+        process_name = incident.get("process_name")
+        driver = incident.get("faulting_driver")
+        product = incident.get("driver_product")
+        service_name = incident.get("service_display_name")
+        lines = ["이번 꺼짐에 남은 이름"]
+        lines.append(f"프로세스: {process_name} (미니덤프)" if process_name else "프로세스: 이 기록에는 없습니다")
+        if driver:
+            lines.append(f"원인 드라이버: {driver}")
+            installed = service_name or product
+            if installed:
+                lines.append(f"이 드라이버 제품: {installed}")
+            else:
+                lines.append("이 드라이버 제품: 서비스 이름을 찾지 못했습니다")
+        else:
+            lines.append("원인 드라이버: 이 기록에는 없습니다")
+        return "\n".join(lines)
+
     def _on_symbol_toggle(self):
         if self.on_toggle_symbols:
             self.on_toggle_symbols(bool(self.var_symbols.get()))
@@ -236,9 +268,23 @@ class DiagnosisTab:
         self.lbl_v_title.configure(text=f"{v_title} (캐시 불러옴)" if from_cache else v_title)
 
         if verdict == "HARDWARE":
-            self.btn_go_hw.configure(text=f"🛒 의심 부품 [{comp}] 교체 가이드 보기 ->")
+            self.btn_go_hw.configure(
+                text=f"🛒 의심 부품 [{comp}] 교체 가이드 보기 ->",
+                fg_color=COLORS["danger"],
+                hover_color=COLORS["danger_hover"],
+            )
+        elif verdict in ("NOTICE", "HEALTHY"):
+            self.btn_go_hw.configure(
+                text="하드웨어 교체 가이드 (현재 교체 근거 없음)",
+                fg_color=COLORS["secondary"],
+                hover_color=COLORS["secondary_hover"],
+            )
         else:
-            self.btn_go_hw.configure(text="🛒 의심 하드웨어 부품 교체 가이드 보기")
+            self.btn_go_hw.configure(
+                text="🛒 의심 하드웨어 부품 교체 가이드 보기",
+                fg_color=COLORS["danger"],
+                hover_color=COLORS["danger_hover"],
+            )
 
         latest = data.get("latest_event")
         if latest:
@@ -251,6 +297,8 @@ class DiagnosisTab:
             self.lbl_v_desc.configure(text=latest_str)
         else:
             self.lbl_v_desc.configure(text="최근 기록된 비정상 종료 이벤트가 없습니다.")
+
+        self.lbl_incident.configure(text=self._format_incident_names(data.get("incident_names") or {}))
 
         sys_info = data.get("system_info") or {}
         if sys_info:

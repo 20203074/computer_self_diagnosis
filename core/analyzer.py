@@ -277,6 +277,105 @@ $result | ConvertTo-Json -Depth 5 -Compress
 
         return None, None
 
+    @staticmethod
+    def _classify_whea(event: Dict[str, Any]) -> str:
+        """WHEA 이벤트를 치명(fatal)과 복구됨(corrected)으로 나눕니다.
+
+        Event ID 17·19와 'corrected' 기록은 장치가 오류를 스스로 고친 경고입니다.
+        꺼짐이나 블루스크린 없이 이것만으로 하드웨어 결함 판정을 내리지 않습니다.
+        """
+        try:
+            event_id = int(event.get("Id") or 0)
+        except (TypeError, ValueError):
+            event_id = 0
+        message = str(event.get("Message") or "").lower()
+        if any(word in message for word in ("fatal", "uncorrectable", "uncorrected", "치명")):
+            return "fatal"
+        if "corrected" in message or "수정된" in message or "복구" in message:
+            return "corrected"
+        if event_id in (18, 47):
+            return "fatal"
+        if event_id in (17, 19):
+            return "corrected"
+        return "other"
+
+    @staticmethod
+    def _lookup_driver_service(driver_name: str) -> Dict[str, str]:
+        """원인 드라이버와 같은 이름의 커널 서비스만 읽습니다. 실행 중인 프로세스는 보지 않습니다."""
+        stem = os.path.splitext(os.path.basename(str(driver_name or "")))[0]
+        if not re.fullmatch(r"[A-Za-z0-9_\-]+", stem):
+            return {}
+        try:
+            import winreg
+        except ImportError:
+            return {}
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, rf"SYSTEM\CurrentControlSet\Services\{stem}") as key:
+                display, _ = winreg.QueryValueEx(key, "DisplayName")
+        except OSError:
+            return {}
+        display_name = str(display or "").strip()
+        if not display_name or display_name.startswith("@"):
+            return {}
+        return {"display_name": display_name}
+
+    @classmethod
+    def _build_incident_names(
+        cls,
+        latest_event: Optional[Dict[str, Any]],
+        minidump_analysis: Optional[Dict[str, Any]],
+        unexp_list: List[Dict[str, Any]],
+        known_drivers: Dict[str, Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """이번 꺼짐 기록에 남은 프로세스·원인 드라이버·그 드라이버 제품만 모읍니다."""
+        dump = minidump_analysis or {}
+        deep = dump.get("deep_analysis") or {}
+        header = dump.get("header") or {}
+        has_dump = bool(header or deep or dump.get("faulting_driver"))
+        has_event = bool(latest_event)
+        has_unexp = bool(unexp_list)
+        if not has_dump and not has_event and not has_unexp:
+            return {"present": False}
+
+        process_name = str(deep.get("process_name") or "").strip() or None
+        driver = None
+        if latest_event and latest_event.get("faulting_driver"):
+            driver = str(latest_event["faulting_driver"]).lower()
+        elif dump.get("faulting_driver"):
+            driver = str(dump["faulting_driver"]).lower()
+        elif deep.get("faulting_driver"):
+            driver = str(deep["faulting_driver"]).lower()
+
+        product = None
+        service_display_name = None
+        if driver:
+            meta = known_drivers.get(driver) or {}
+            product = str(meta.get("name") or "").strip() or None
+            service_display_name = cls._lookup_driver_service(driver).get("display_name") or None
+            if not product:
+                product = service_display_name
+
+        if latest_event:
+            when = latest_event.get("time")
+            title = latest_event.get("title")
+        elif has_dump:
+            when = None
+            code = header.get("bugcheck_code_hex") or ""
+            title = f"미니덤프 {code}".strip()
+        else:
+            when = unexp_list[0].get("Time")
+            title = "예기치 않은 시스템 종료"
+
+        return {
+            "present": True,
+            "time": when,
+            "title": title,
+            "process_name": process_name,
+            "faulting_driver": driver,
+            "driver_product": product,
+            "service_display_name": service_display_name,
+        }
+
     def analyze(
         self,
         force_refresh: bool = True,
@@ -402,10 +501,23 @@ $result | ConvertTo-Json -Depth 5 -Compress
         if self.raw_data.get("error"):
             evidence_list.append(f"시스템 로그 수집 중 경고가 발생했습니다: {self.raw_data['error']}")
 
-        if whea_list:
+        fatal_whea = [w for w in whea_list if self._classify_whea(w) == "fatal"]
+        corrected_whea = [w for w in whea_list if self._classify_whea(w) == "corrected"]
+        other_whea = [w for w in whea_list if self._classify_whea(w) == "other"]
+        if fatal_whea:
             hw_score += 15
             component_scores["CPU_OR_MAINBOARD"] += 15
-            evidence_list.append(f"WHEA-Logger 하드웨어 치명적 에러 감지됨 ({len(whea_list)}건)")
+            evidence_list.append(f"WHEA-Logger 하드웨어 치명적 에러 감지됨 ({len(fatal_whea)}건)")
+        if corrected_whea:
+            evidence_list.append(
+                f"WHEA-Logger 복구된 오류 {len(corrected_whea)}건 "
+                "(장치가 스스로 고친 기록이며, 꺼짐·블루스크린의 근거는 아닙니다)"
+            )
+        if other_whea:
+            evidence_list.append(
+                f"WHEA-Logger 참고 기록 {len(other_whea)}건 "
+                "(치명 오류로 확인되지 않아 하드웨어 결함으로 보지 않습니다)"
+            )
 
         if thermal_list:
             hw_score += 14
@@ -514,7 +626,33 @@ $result | ConvertTo-Json -Depth 5 -Compress
             else "UNKNOWN"
         )
 
-        if hw_score > sw_score:
+        critical_sensors = [
+            sw for sw in (sensors.get("warnings") or [])
+            if isinstance(sw, dict) and sw.get("severity") == "CRITICAL"
+        ]
+        has_hard_failure = bool(
+            events_timeline
+            or unexp_list
+            or minidumps
+            or thermal_list
+            or unhealthy_disks
+            or fatal_whea
+            or critical_sensors
+        )
+        has_advisory = bool(
+            corrected_whea
+            or other_whea
+            or driver_audit.get("warnings")
+            or (sensors.get("warnings") if isinstance(sensors, dict) else None)
+        )
+
+        # 꺼짐·덤프·치명 오류가 없으면 구버전 드라이버나 복구된 WHEA만으로 빨간 결함 판정을 내리지 않습니다.
+        if not has_hard_failure and has_advisory:
+            verdict = "NOTICE"
+            verdict_title = "비정상 종료 기록 없음. 드라이버·복구된 오류는 참고 항목입니다"
+            confidence = "참고"
+            primary_component = "UNKNOWN"
+        elif hw_score > sw_score:
             verdict = "HARDWARE"
             verdict_title = "하드웨어 부품 이상 또는 전력 공급 결함 의심"
             confidence = "높음" if hw_score >= 15 else "보통"
@@ -526,7 +664,7 @@ $result | ConvertTo-Json -Depth 5 -Compress
             verdict = "USER_ACTION"
             verdict_title = "사용자에 의한 강제 전원 끄기"
             confidence = "높음"
-        elif not events_timeline and not whea_list and not thermal_list and not unhealthy_disks and not unexp_list:
+        elif not has_hard_failure:
             verdict = "HEALTHY"
             verdict_title = "최근 비정상 꺼짐 이력이 감지되지 않음"
             confidence = "높음"
@@ -535,8 +673,19 @@ $result | ConvertTo-Json -Depth 5 -Compress
             verdict_title = "소프트웨어 및 하드웨어 복합 요인"
             confidence = "보통"
 
-        is_hardware_fault = (verdict in ("HARDWARE", "COMPLEX") or hw_score >= 5)
-        is_software_fault = (verdict in ("SOFTWARE", "COMPLEX") or sw_score >= 4 or fast_startup_enabled)
+        if verdict in ("NOTICE", "HEALTHY", "USER_ACTION"):
+            is_hardware_fault = False
+            is_software_fault = verdict == "HEALTHY" and bool(fast_startup_enabled)
+        else:
+            is_hardware_fault = (verdict in ("HARDWARE", "COMPLEX") or hw_score >= 5)
+            is_software_fault = (verdict in ("SOFTWARE", "COMPLEX") or sw_score >= 4 or fast_startup_enabled)
+
+        incident_names = self._build_incident_names(
+            latest_event=latest_event,
+            minidump_analysis=minidump_analysis,
+            unexp_list=unexp_list,
+            known_drivers=known_drivers,
+        )
 
         result = {
             "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -547,6 +696,7 @@ $result | ConvertTo-Json -Depth 5 -Compress
             "is_hardware_fault": is_hardware_fault,
             "is_software_fault": is_software_fault,
             "latest_event": latest_event,
+            "incident_names": incident_names,
             "events_timeline": events_timeline,
             "evidence_list": evidence_list,
             "system_info": system_info,
