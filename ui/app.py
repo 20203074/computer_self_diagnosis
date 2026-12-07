@@ -145,6 +145,7 @@ class ShutDownDoctorApp(ctk.CTk):
             on_go_repair=lambda: self.tabview.set(TABS["repair"]),
             on_open_url=self.controller.open_support_url,
             on_toggle_symbols=self.controller.set_online_symbols_enabled,
+            on_memory_test=self._run_memory_from_diagnosis,
         )
         self.repair_tab = RepairTab(
             tab_repair,
@@ -191,8 +192,7 @@ class ShutDownDoctorApp(ctk.CTk):
 
     def _ask_repair_exit(self) -> str:
         """종료 선택. 'stay' | 'stop' | 'rollback'."""
-        risky = self.controller.repair_interrupt_is_risky
-        can_rollback = self.controller.restore_point_sequence is not None
+        can_rollback = self.controller.can_rollback_applied_changes
         dialog = ctk.CTkToplevel(self)
         dialog.title("자동 수리 중단")
         dialog.geometry("520x280")
@@ -209,19 +209,16 @@ class ShutDownDoctorApp(ctk.CTk):
         ).pack(anchor="w", padx=20, pady=(18, 6))
 
         body = (
-            "지금 창을 닫으면 수리는 중간에 멈추고, 백그라운드에서 계속 돌지 않습니다."
+            "창을 닫으면 다음 수리 단계는 시작하지 않습니다. "
+            "지금 돌아가는 시스템 파일 검사(SFC), 이미지 복구(DISM), 디스크 검사는 "
+            "중간에서 끊지 않고 그 명령이 끝난 뒤 멈춥니다. "
+            "백그라운드에서 나머지 수리를 이어 가지 않습니다."
         )
-        if risky and can_rollback:
+        if can_rollback:
             body += (
-                "\n\n지금 단계는 중간에 끊기면 Windows 구성 요소, 시스템 파일, "
-                "업데이트 서비스 또는 네트워크 설정이 중간 상태로 남을 수 있습니다. "
+                "\n\n이미 적용된 빠른 시작 끄기 또는 네트워크 설정은 "
                 "이번 수리 전에 만든 복원 지점으로 되돌릴 수 있습니다. "
                 "되돌리기를 선택하면 Windows가 다시 시작됩니다."
-            )
-        elif risky:
-            body += (
-                "\n\n지금 단계는 중간에 끊기면 시스템 상태가 중간에서 멈출 수 있습니다. "
-                "이번 수리에서 복원 지점을 만들지 못해 자동으로 되돌리지는 못합니다."
             )
         ctk.CTkLabel(
             dialog,
@@ -254,7 +251,7 @@ class ShutDownDoctorApp(ctk.CTk):
             hover_color=COLORS["danger_hover"],
             command=lambda: _choose("stop"),
         ).pack(side="left", padx=(0, 8))
-        if risky and can_rollback:
+        if can_rollback:
             ctk.CTkButton(
                 row,
                 text="복원 후 종료",
@@ -266,6 +263,10 @@ class ShutDownDoctorApp(ctk.CTk):
         dialog.protocol("WM_DELETE_WINDOW", lambda: _choose("stay"))
         self.wait_window(dialog)
         return choice["value"]
+
+    def _run_memory_from_diagnosis(self):
+        self.tabview.set(TABS["repair"])
+        self.repair_tab._do_schedule_memtest()
 
     def _copy_text(self, text: str):
         self.clipboard_clear()
@@ -314,7 +315,11 @@ class ShutDownDoctorApp(ctk.CTk):
             self.btn_rescan.configure(state="normal", text="🔄 정밀 재진단")
 
         self.diagnosis_tab.update(data, from_cache=from_cache)
+        self.repair_tab.sync_recommendation(data)
         self.repair_tab.sync_fast_startup_label()
-        self.hardware_tab.select_component(data.get("primary_component", "PSU_OR_POWER"))
+        if data.get("is_hardware_fault"):
+            self.hardware_tab.select_component(data.get("primary_component") or "")
+        else:
+            self.hardware_tab.show_no_replacement()
         self.history_tab.refresh()
         self.export_tab.refresh_preview()

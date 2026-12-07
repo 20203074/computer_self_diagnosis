@@ -14,6 +14,7 @@ from typing import Optional
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core.analyzer import SystemShutdownAnalyzer
+from core.form_factor import classify_form_factor
 from core.hardware_advisor import get_hardware_advice
 from core.repair_engine import (
     ALLOWED_REPAIR_TASKS,
@@ -41,7 +42,10 @@ def run_cli_diagnosis(
 
     print(f"\n[최종 진단 결과]: {res.get('verdict')} - {res.get('verdict_title')}")
     print(f" - 진단 신뢰도: {res.get('confidence')}")
-    print(f" - 핵심 의심 부품/영역: {res.get('primary_component')}")
+    print(f" - 이번 조치 부품: {res.get('primary_component')}")
+    action = res.get("recommended_action") or {}
+    if action:
+        print(f" - 다음 조치: {action.get('title')}")
 
     sensors = res.get("sensors") or {}
     if sensors.get("available"):
@@ -93,7 +97,8 @@ def run_cli_diagnosis(
             print(" - 원인 드라이버: 이 기록에는 없습니다")
 
     if res.get("is_hardware_fault"):
-        hw = get_hardware_advice(res.get("primary_component", "PSU_OR_POWER"))
+        form_factor = (res.get("system_info") or {}).get("FormFactor") or classify_form_factor(res.get("system_info"))
+        hw = get_hardware_advice(res.get("primary_component", "PSU_OR_POWER"), form_factor)
         print("\n[하드웨어 교체 가이드]")
         print(f" - 점검 부품: {hw.get('component_name')}")
         print(f" - 교체 긴급도: {hw.get('urgency')} | 난이도: {hw.get('difficulty')}")

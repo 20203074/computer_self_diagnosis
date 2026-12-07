@@ -63,7 +63,10 @@ from core.data_loader import get_base_dir
 
 PROGRESS_PREFIX = "@@PROGRESS:"
 RESTORE_POINT_MARK = "@@RESTOREPOINT|"
+APPLIED_MARK = "@@APPLIED|"
 RESTORE_POINT_DESCRIPTION = "PC꺼짐해결사_수리전_자동복원지점"
+# 중간에서 프로세스를 끊으면 Windows 구성 요소 저장소가 남는 명령
+_FINISH_FIRST_COMMANDS = frozenset({"sfc.exe", "dism.exe", "chkdsk.exe"})
 RISKY_TASK_IDS = frozenset({"dism", "sfc", "clean_update_cache", "reset_network"})
 _DISM_BAR_RE = re.compile(r"^\[[=\s]*(\d+(?:\.\d+)?)%[=\s]*\]$")
 _RISKY_STATUS_MARKERS = (
@@ -83,6 +86,19 @@ def interrupt_risk_from_status(text: str) -> bool:
     """진행 문구가 중간에 끊기면 시스템 상태가 남을 수 있는 단계인지 판별합니다."""
     blob = text or ""
     return any(marker in blob for marker in _RISKY_STATUS_MARKERS)
+
+
+def parse_applied_change(line: str) -> Optional[str]:
+    """이미 적용된 되돌릴 변경만 꺼냅니다. 빠른 시작 또는 네트워크 설정입니다."""
+    if APPLIED_MARK not in (line or ""):
+        return None
+    match = re.search(r"@@APPLIED\|([a-z_]+)", line)
+    if not match:
+        return None
+    name = match.group(1)
+    if name in ("fast_startup", "winsock"):
+        return name
+    return None
 
 
 def parse_restore_point_marker(line: str) -> Optional[int]:
@@ -108,7 +124,6 @@ ALLOWED_REPAIR_TASKS: Dict[str, Dict[str, Any]] = {
             "sfc.exe /scannow",
             "chkdsk.exe <SystemDrive> /scan",
             "Windows Update 임시 다운로드 캐시 정리 (wuauserv/bits 재시작 포함)",
-            "netsh winsock reset & netsh int ip reset",
         ],
     },
     "disable_fast_startup": {
@@ -281,7 +296,7 @@ def _is_process_exited(h_process: Optional[int]) -> bool:
 
 
 def watch_parent_and_cancel(parent_pid: int, engine: "SoftwareRepairEngine") -> None:
-    """창 프로세스가 끝나면 승격 워커가 자식 수리 명령을 스스로 멈춥니다."""
+    """창 프로세스가 끝나면 다음 수리 단계를 시작하지 않습니다. SFC·DISM·CHKDSK는 끝까지 둡니다."""
     if parent_pid <= 0 or parent_pid == os.getpid() or wintypes is None or not hasattr(ctypes, "windll"):
         return
     synchronize = 0x00100000
@@ -461,25 +476,37 @@ def run_elevated_task_isolated(
                     log_callback("⚠ 수리 워커 프로세스가 완료 신호 없이 종료되었습니다.")
                 return False
 
-            if (now - last_activity) > idle_timeout_sec:
+            timed_out = (now - last_activity) > idle_timeout_sec or (now - start_time) > max_total_sec
+            if timed_out and not cancel_sent:
+                cancel_sent = True
+                try:
+                    cancel_marker.write_text("CANCEL", encoding="utf-8")
+                except OSError:
+                    pass
                 if log_callback:
-                    log_callback("⚠ 수리 워커가 장시간(15분 이상) 응답이 없어 대기를 종료합니다.")
-                return False
-
-            if (now - start_time) > max_total_sec:
-                if log_callback:
-                    log_callback("⚠ 전체 최대 허용 시간(60분)을 초과해 대기를 종료합니다.")
-                return False
+                    log_callback(
+                        "⚠ 수리 대기가 제한 시간을 넘었습니다. "
+                        "지금 Windows 명령이 끝난 뒤 다음 단계는 시작하지 않습니다. "
+                        "SFC·DISM·CHKDSK는 중간에서 끊지 않습니다."
+                    )
 
             time.sleep(0.35)
     finally:
-        _close_process_handle(h_process)
-        for p in (log_path, done_marker, cancel_marker, done_marker.with_suffix(".done.tmp")):
+        worker_alive = bool(h_process) and not _is_process_exited(h_process)
+        if worker_alive:
             try:
-                if p.is_file():
-                    p.unlink()
+                cancel_marker.write_text("CANCEL", encoding="utf-8")
             except OSError:
                 pass
+            _close_process_handle(h_process)
+        else:
+            _close_process_handle(h_process)
+            for p in (log_path, done_marker, cancel_marker, done_marker.with_suffix(".done.tmp")):
+                try:
+                    if p.is_file():
+                        p.unlink()
+                except OSError:
+                    pass
 
 
 class SoftwareRepairEngine:
@@ -490,6 +517,7 @@ class SoftwareRepairEngine:
         self._cancel_requested = False
         self._cancel_file = cancel_file
         self._current_process: Optional[subprocess.Popen] = None
+        self._finish_current_command = False
         self._lock = threading.Lock()
 
     def is_cancel_requested(self) -> bool:
@@ -505,11 +533,12 @@ class SoftwareRepairEngine:
         self._cancel_requested = False
 
     def cancel(self):
-        """실행 중인 수리 작업과 활성 서브프로세스를 즉시 중단합니다."""
+        """다음 단계를 막습니다. SFC·DISM·CHKDSK는 지금 명령이 끝날 때까지 둡니다."""
         self._cancel_requested = True
         with self._lock:
             proc = self._current_process
-        if proc is not None and proc.poll() is None:
+            finish_first = self._finish_current_command
+        if proc is not None and proc.poll() is None and not finish_first:
             try:
                 proc.terminate()
             except OSError:
@@ -569,7 +598,11 @@ class SoftwareRepairEngine:
         if log_callback:
             log_callback(f"[실행 명령] {' '.join(command_list)}")
 
+        command_name = os.path.basename(command_list[0]).lower() if command_list else ""
+        finish_first = command_name in _FINISH_FIRST_COMMANDS
         preferred_enc = self._preferred_encoding()
+        with self._lock:
+            self._finish_current_command = finish_first
         process = subprocess.Popen(
             command_list,
             stdout=subprocess.PIPE,
@@ -584,6 +617,8 @@ class SoftwareRepairEngine:
         stop_watcher = threading.Event()
 
         def _watch_cancel():
+            if finish_first:
+                return
             while not stop_watcher.is_set() and process.poll() is None:
                 if self.is_cancel_requested():
                     try:
@@ -597,16 +632,21 @@ class SoftwareRepairEngine:
         watcher.start()
 
         filter_state: Dict[str, Any] = {}
+        announced_finish = False
         try:
             assert process.stdout is not None
             raw_buf = b""
             while True:
-                if self.is_cancel_requested():
+                if self.is_cancel_requested() and not finish_first:
                     if process.poll() is None:
                         process.terminate()
                     if log_callback:
                         log_callback("[작업 중단] 사용자 요청에 의해 작업이 취소되었습니다.")
                     return -1
+                if self.is_cancel_requested() and finish_first and not announced_finish:
+                    announced_finish = True
+                    if log_callback:
+                        log_callback("[작업 중단] 지금 명령은 끝까지 실행하고, 다음 단계는 시작하지 않습니다.")
 
                 chunk = process.stdout.read(256)
                 if not chunk:
@@ -650,6 +690,7 @@ class SoftwareRepairEngine:
             with self._lock:
                 if self._current_process is process:
                     self._current_process = None
+                    self._finish_current_command = False
 
     def create_restore_point(self, log_callback: Optional[Callable[[str], None]] = None) -> bool:
         """안전한 수리를 위해 Windows 시스템 복원 지점을 생성합니다."""
@@ -712,6 +753,8 @@ class SoftwareRepairEngine:
                 winreg.SetValueEx(key, "HiberbootEnabled", 0, winreg.REG_DWORD, 1 if enabled else 0)
             if log_callback:
                 log_callback(f"✔ '빠른 시작 켜기'가 성공적으로 {action_label}되었습니다.")
+                if not enabled:
+                    log_callback(f"{APPLIED_MARK}fast_startup")
             return True
         except PermissionError:
             if log_callback:
@@ -858,6 +901,8 @@ class SoftwareRepairEngine:
             ok = (r1.returncode == 0 and r2.returncode == 0)
             if log_callback:
                 log_callback("✔ 네트워크 커널 스택 초기화가 완료되었습니다." if ok else "⚠ 네트워크 리셋 중 일부 항목 실패")
+                if ok:
+                    log_callback(f"{APPLIED_MARK}winsock")
             return ok
         except Exception as e:
             if log_callback:
@@ -933,7 +978,6 @@ class SoftwareRepairEngine:
             (0.60, "4/6 손상된 시스템 파일 복구 (SFC) 중...", self.run_sfc_repair, True),
             (0.82, "5/6 디스크 파일 시스템 검사 (CHKDSK) 중...", self.run_chkdsk_scan, True),
             (0.92, "6/6 손상된 캐시 정리 중...", self.clean_update_cache, False),
-            (0.97, "6/6 네트워크 스택 초기화 중...", self.reset_network_winsock, False),
         ]
 
         if log_callback:

@@ -152,8 +152,9 @@ class ReportGenerator:
                 lines.append(f" - {lk.get('name')}: {lk.get('url')} ({lk.get('reason')})")
             lines.append("")
 
+        form_factor = (analysis.get("system_info") or {}).get("FormFactor") or "desktop"
         if analysis.get("is_hardware_fault"):
-            hw_info = get_hardware_advice(analysis.get("primary_component", "PSU_OR_POWER"))
+            hw_info = get_hardware_advice(analysis.get("primary_component", "PSU_OR_POWER"), form_factor)
             lines.extend([
                 "[4. 하드웨어 점검 및 부품 교체 가이드]",
                 f" - 의심 부품: {hw_info.get('component_name')}",
@@ -168,11 +169,11 @@ class ReportGenerator:
                 lines.append(f"   - {spec}")
             lines.append("")
 
+        action = analysis.get("recommended_action") or {}
         lines.extend([
-            "[5. 소프트웨어 수리 권장 사항]",
-            " - Windows 시스템 파일 무결성 복구 (SFC / DISM)",
-            " - '빠른 시작 켜기' 전원 관리 기능 비활성화",
-            " - 충돌 드라이버 최신 업데이트 또는 안전모드 DDU 클린 재설치",
+            "[5. 이번 기록의 다음 조치]",
+            f" - {action.get('title') or '진단 결과에 다음 조치가 없습니다.'}",
+            f" - {action.get('detail') or ''}",
             "",
             "[6. 최근 발생 이력 타임라인]",
         ])
@@ -201,7 +202,9 @@ class ReportGenerator:
     def build_html_report(analysis: Dict[str, Any]) -> str:
         """XSS 안전하게 이스케이프된 반응형 HTML 보고서 문자열을 생성합니다."""
         stats = analysis.get("statistics", {})
-        hw_info = get_hardware_advice(analysis.get("primary_component", "PSU_OR_POWER"))
+        form_factor = (analysis.get("system_info") or {}).get("FormFactor") or "desktop"
+        hw_info = get_hardware_advice(analysis.get("primary_component", "PSU_OR_POWER"), form_factor)
+        action = analysis.get("recommended_action") or {}
 
         ev_html = "".join(f"<li>{_esc(ev)}</li>" for ev in analysis.get("evidence_list", []))
 
@@ -384,7 +387,8 @@ class ReportGenerator:
 
         <div class="card" style="border-left: 6px solid #38bdf8;">
             <h2 style="margin:0 0 8px 0; font-size: 18px; color: #f1f5f9;">진단 결과: {_esc(analysis.get('verdict_title'))}</h2>
-            <p style="margin:4px 0; color:#cbd5e1;">판정 분류: <strong>{_esc(analysis.get('verdict'))}</strong> | 신뢰도: <strong>{_esc(analysis.get('confidence'))}</strong> | 핵심 원인 부품: <strong>{_esc(analysis.get('primary_component'))}</strong></p>
+            <p style="margin:4px 0; color:#cbd5e1;">판정 분류: <strong>{_esc(analysis.get('verdict'))}</strong> | 신뢰도: <strong>{_esc(analysis.get('confidence'))}</strong> | 이번 조치 부품: <strong>{_esc(analysis.get('primary_component'))}</strong></p>
+            <p style="margin:4px 0; color:#e2e8f0;"><strong>다음 조치:</strong> {_esc(action.get('title'))}<br>{_esc(action.get('detail'))}</p>
         </div>
         {incident_html}
 

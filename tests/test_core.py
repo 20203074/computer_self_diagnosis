@@ -40,6 +40,7 @@ from core.repair_engine import (
     _drain_log_file,
     build_elevated_worker_launch_spec,
     interrupt_risk_from_status,
+    parse_applied_change,
     parse_restore_point_marker,
     filter_progress_spam,
     format_progress_line,
@@ -154,6 +155,9 @@ class TestJsonDataAndSecurity(unittest.TestCase):
         result = analyzer.analyze(force_refresh=False, enable_cdb=False)
         self.assertEqual(result["verdict"], "HARDWARE")
         self.assertEqual(result["primary_component"], "CPU_OR_MAINBOARD")
+        self.assertIn("순간 종료", result["verdict_title"])
+        self.assertIn("WHEA", result["verdict_title"])
+        self.assertNotIn("전력 공급 결함 의심", result["verdict_title"])
 
     def test_corrected_whea_and_old_drivers_do_not_raise_hardware_alarm(self):
         """복구된 WHEA와 구버전 드라이버만으로는 빨간 하드웨어 결함 판정이 나면 안 된다."""
@@ -241,6 +245,151 @@ class TestJsonDataAndSecurity(unittest.TestCase):
         html_out = ReportGenerator.build_html_report({"incident_names": named, "evidence_list": [], "statistics": {}, "events_timeline": []})
         self.assertIn("Cyberpunk2077.exe", html_out)
         self.assertIn("이번 꺼짐에 남은 이름", html_out)
+
+    def test_verdict_follows_the_incident_not_a_power_supply_score(self):
+        """같은 시각의 WHEA는 원인으로 붙고, 문장은 그 꺼짐의 코드에서 나옵니다."""
+        analyzer = SystemShutdownAnalyzer()
+        analyzer.raw_data = {
+            "KernelPower": [
+                {"Time": "2026-12-01 10:00:00", "BugcheckCode": "292", "PowerButtonTimestamp": "0"}
+            ],
+            "BugChecks": [],
+            "WheaErrors": [{"Time": "2026-10-01 10:00:00", "Id": 18, "Message": "CPU fatal"}],
+            "ThermalEvents": [],
+            "Disks": [],
+            "Minidumps": [],
+            "FastStartup": 0,
+            "SystemInfo": {},
+            "Sensors": {"warnings": [{"severity": "CRITICAL", "component": "PSU_OR_POWER", "message": "지금 뜨겁습니다"}]},
+        }
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertIn("0x00000124", result["verdict_title"])
+        self.assertNotIn("전력 공급 결함", result["verdict_title"])
+        self.assertNotIn("같은 시각의 WHEA", result["verdict_title"])
+        self.assertEqual(result["primary_component"], "CPU_OR_MAINBOARD")
+        self.assertEqual(result["recommended_action"]["kind"], "hardware_check")
+
+    def test_live_sensor_alone_does_not_become_a_hardware_fault(self):
+        analyzer = SystemShutdownAnalyzer()
+        analyzer.raw_data = {
+            "KernelPower": [],
+            "UnexpectedShutdowns": [],
+            "BugChecks": [],
+            "WheaErrors": [],
+            "ThermalEvents": [],
+            "Disks": [],
+            "Minidumps": [],
+            "FastStartup": 0,
+            "SystemInfo": {},
+            "Sensors": {"warnings": [{"severity": "CRITICAL", "message": "CPU 95C"}]},
+        }
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertEqual(result["verdict"], "NOTICE")
+        self.assertEqual(result["recommended_action"]["kind"], "none")
+        self.assertFalse(result["is_hardware_fault"])
+
+    def test_laptop_power_guide_does_not_describe_an_atx_supply(self):
+        analyzer = SystemShutdownAnalyzer()
+        analyzer.raw_data = {
+            "KernelPower": [
+                {"Time": "2026-12-01 10:00:00", "BugcheckCode": "0", "PowerButtonTimestamp": "0"}
+            ],
+            "BugChecks": [],
+            "WheaErrors": [],
+            "ThermalEvents": [],
+            "Disks": [],
+            "Minidumps": [],
+            "FastStartup": 0,
+            "SystemInfo": {"PCSystemType": 2, "Model": "ROG Strix"},
+        }
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertEqual(result["system_info"]["FormFactor"], "laptop")
+        self.assertIn("순간 종료", result["verdict_title"])
+        self.assertNotIn("전력 공급 결함", result["verdict_title"])
+        guide = get_hardware_advice(result["primary_component"], "laptop")
+        blob = " ".join(guide.get("replacement_steps", [])) + guide.get("why_it_happened", "")
+        self.assertNotIn("나사 4개", blob)
+        self.assertIn("어댑터", blob)
+        joined = " ".join(ALLOWED_REPAIR_TASKS["full_repair"]["commands"]).lower()
+        self.assertNotIn("winsock", joined)
+
+    def test_verdict_uses_bugcheck_and_ignores_live_sensor_score(self):
+        analyzer = SystemShutdownAnalyzer()
+        analyzer.raw_data = {
+            "KernelPower": [
+                {"Time": "2026-12-01 10:00:00", "BugcheckCode": "292", "PowerButtonTimestamp": "0"}
+            ],
+            "BugChecks": [],
+            "WheaErrors": [],
+            "ThermalEvents": [],
+            "Disks": [],
+            "Minidumps": [],
+            "FastStartup": 0,
+            "Sensors": {"warnings": [{"severity": "CRITICAL", "component": "PSU_OR_POWER", "message": "전압 낮음"}]},
+        }
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertIn("0x00000124", result["verdict_title"])
+        self.assertIn("WHEA_UNCORRECTABLE_ERROR", result["verdict_title"])
+        self.assertEqual(result["primary_component"], "CPU_OR_MAINBOARD")
+        self.assertNotIn("전력 공급 결함 의심", result["verdict_title"])
+
+        analyzer.raw_data = {
+            "KernelPower": [],
+            "UnexpectedShutdowns": [],
+            "BugChecks": [],
+            "WheaErrors": [],
+            "ThermalEvents": [],
+            "Disks": [],
+            "Minidumps": [],
+            "FastStartup": 0,
+            "Sensors": {"warnings": [{"severity": "CRITICAL", "message": "CPU 93도"}]},
+            "InstalledDrivers": [],
+            "SystemInfo": {},
+        }
+        quiet = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertEqual(quiet["verdict"], "NOTICE")
+        self.assertFalse(quiet["is_hardware_fault"])
+        self.assertEqual(quiet["recommended_action"]["kind"], "none")
+
+    def test_laptop_power_loss_guide_and_single_next_action(self):
+        analyzer = SystemShutdownAnalyzer()
+        analyzer.raw_data = {
+            "KernelPower": [
+                {"Time": "2026-12-01 11:00:00", "BugcheckCode": "0", "PowerButtonTimestamp": "0"}
+            ],
+            "BugChecks": [],
+            "WheaErrors": [],
+            "ThermalEvents": [],
+            "Disks": [],
+            "Minidumps": [],
+            "FastStartup": 0,
+            "SystemInfo": {"PCSystemType": 2, "Manufacturer": "ASUSTeK", "Model": "ROG Strix G15"},
+        }
+        result = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertEqual(result["system_info"]["FormFactor"], "laptop")
+        self.assertIn("순간 종료", result["verdict_title"])
+        self.assertEqual(result["recommended_action"]["kind"], "hardware_check")
+        guide = get_hardware_advice("PSU_OR_POWER", "laptop")
+        self.assertIn("어댑터", guide["component_name"])
+        self.assertNotIn("나사 4개", "\n".join(guide["replacement_steps"]))
+
+        analyzer.raw_data["KernelPower"] = [
+            {"Time": "2026-12-01 11:00:00", "BugcheckCode": "278", "PowerButtonTimestamp": "0"}
+        ]
+        analyzer.raw_data["BugChecks"] = [
+            {"Time": "2026-12-01 11:00:10", "Message": "Faulting module: nvlddmkm.sys"}
+        ]
+        gpu = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertEqual(gpu["recommended_action"]["kind"], "oem_driver")
+        self.assertFalse(gpu["is_hardware_fault"])
+        self.assertIn("제조사", gpu["recommended_action"]["title"])
+
+        analyzer.raw_data["KernelPower"] = [
+            {"Time": "2026-12-01 11:00:00", "BugcheckCode": "26", "PowerButtonTimestamp": "0"}
+        ]
+        analyzer.raw_data["BugChecks"] = []
+        memory = analyzer.analyze(force_refresh=False, enable_cdb=False)
+        self.assertEqual(memory["recommended_action"]["kind"], "memory_diagnostic")
 
     def test_analyzer_thermal_query_excludes_boot_event_125(self):
         """회귀 테스트: 정상 부팅 정보 로그 Event ID 125가 과열 셧다운 필터에 포함되지 않아야 함."""
@@ -662,8 +811,12 @@ class TestJsonDataAndSecurity(unittest.TestCase):
             cancel_flag = Path(tmpdir) / "worker.cancel"
             ctrl._cancel_file = cancel_flag
             ctrl.note_repair_output("@@RESTOREPOINT|42")
+            ctrl.note_repair_output("@@APPLIED|fast_startup")
             ctrl.note_repair_output("4/6 손상된 시스템 파일 복구 (SFC) 중...")
+            self.assertEqual(parse_applied_change("@@APPLIED|winsock"), "winsock")
+            self.assertIsNone(parse_applied_change("4/6 손상된 시스템 파일 복구 (SFC) 중..."))
             self.assertEqual(ctrl.restore_point_sequence, 42)
+            self.assertTrue(ctrl.can_rollback_applied_changes)
             self.assertTrue(ctrl.repair_interrupt_is_risky)
             ctrl.stop_repair_for_shutdown()
             self.assertEqual(cancel_flag.read_text(encoding="utf-8"), "CANCEL")
@@ -681,6 +834,15 @@ class TestJsonDataAndSecurity(unittest.TestCase):
         engine2 = SoftwareRepairEngine()
         engine2.cancel()
         self.assertTrue(engine2.is_cancel_requested())
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.stdout.read.side_effect = [b"running\n", b""]
+        proc.wait.return_value = 0
+        engine2._cancel_requested = True
+        with patch("core.repair_engine.subprocess.Popen", return_value=proc):
+            code = engine2.run_command_stream(["sfc.exe", "/scannow"], log_callback=lambda _m: None)
+        self.assertNotEqual(code, -1)
+        proc.terminate.assert_not_called()
         with patch.object(engine2, "run_sfc_repair", return_value=True) as mock_sfc:
             self.assertTrue(engine2.execute_task_sync("sfc"))
             self.assertFalse(engine2.is_cancel_requested())

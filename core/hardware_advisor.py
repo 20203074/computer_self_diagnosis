@@ -4,8 +4,11 @@
 - 실제 가이드 데이터는 data/hardware_guides.json에서 로드됩니다.
 """
 
+import copy
 from typing import Any, Dict, List, Tuple
+
 from core.data_loader import load_hardware_guides
+from core.form_factor import classify_form_factor
 
 HARDWARE_GUIDES: Dict[str, Dict[str, Any]] = load_hardware_guides()
 
@@ -42,17 +45,29 @@ def resolve_hardware_key(component_key: str) -> str:
     return "PSU_OR_POWER"
 
 
-def get_hardware_advice(component_key: str) -> Dict[str, Any]:
-    """의심 부품에 따른 맞춤 하드웨어 교체 가이드를 반환합니다."""
+def get_hardware_advice(component_key: str, form_factor: str = "desktop") -> Dict[str, Any]:
+    """의심 부품 가이드를 반환합니다. 노트북이면 데스크톱 분해 절차 대신 노트북 안내를 씁니다."""
     guides = load_hardware_guides()
     resolved = resolve_hardware_key(component_key)
-    return guides.get(resolved) or guides.get("PSU_OR_POWER") or _FALLBACK_GUIDE
+    source = guides.get(resolved) or guides.get("PSU_OR_POWER") or _FALLBACK_GUIDE
+    guide = copy.deepcopy(source)
+    laptop = guide.pop("laptop", None)
+    if form_factor == "laptop" and isinstance(laptop, dict):
+        guide.update(laptop)
+    return guide
 
 
-def get_hardware_menu_items() -> List[Tuple[str, str]]:
+def get_hardware_menu_items(form_factor: str = "desktop") -> List[Tuple[str, str]]:
     """UI 드롭다운용 (component_key, menu_label) 목록을 반환합니다."""
     guides = load_hardware_guides()
-    return [
-        (key, info.get("menu_label", info.get("component_name", key)))
-        for key, info in guides.items()
-    ]
+    items: List[Tuple[str, str]] = []
+    for key, info in guides.items():
+        label = info.get("menu_label", info.get("component_name", key))
+        if form_factor == "laptop":
+            label = (info.get("laptop") or {}).get("menu_label") or label
+        items.append((key, label))
+    return items
+
+
+def form_factor_of(system_info: Dict[str, Any]) -> str:
+    return classify_form_factor(system_info)

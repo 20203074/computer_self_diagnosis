@@ -83,10 +83,34 @@ class HardwareTab:
         _, info = self.controller.get_hardware_guide_by_label(selected_label)
         self._apply_guide(info)
 
+    def refresh_menu(self):
+        labels = self.controller.get_hardware_dropdown_labels()
+        if labels:
+            self.hw_menu.configure(values=labels)
+
     def select_component(self, component_key: str):
+        self.refresh_menu()
         _, label, info = self.controller.get_hardware_guide_by_component(component_key)
         self.hw_menu.set(label)
         self._apply_guide(info)
+
+    def show_no_replacement(self):
+        """이번 기록이 부품 교체를 가리키지 않으면 데스크톱 파워 안내를 열지 않습니다."""
+        self.refresh_menu()
+        self._apply_guide(
+            {
+                "icon": "✓",
+                "component_name": "이번 진단에서 바꿀 부품이 없습니다",
+                "urgency": "없음",
+                "difficulty": "해당 없음",
+                "estimated_time": "-",
+                "estimated_cost": "-",
+                "why_it_happened": "꺼짐 기록이 없거나, 이번 조치가 부품 교체가 아닙니다. 어댑터나 그래픽 카드를 열지 않아도 됩니다.",
+                "pre_check_list": ["위쪽 메뉴는 참고용입니다. 진단이 가리키지 않은 부품은 교체 근거가 아닙니다."],
+                "purchase_guide": {"specs": ["이번 화면에서는 부품 구매를 안내하지 않습니다."]},
+                "replacement_steps": ["나사를 풀거나 슬롯에서 카드를 빼지 않습니다."],
+            }
+        )
 
     def _apply_guide(self, info: dict):
         self.lbl_hw_name.configure(text=f"{info.get('icon', '🔧')} {info.get('component_name')}")

@@ -4,10 +4,9 @@
 - Windows 이벤트 로그(Kernel-Power 41, Event 6008, WER 1001, WHEA, Thermal Shutdown 86/125) 수집
 - 시스템 하드웨어 사양(OS/빌드/업타임, CPU, GPU+드라이버 버전, RAM, 메인보드) 자동 수집
 - 시간 윈도우(±60초) 기반 드라이버 매칭 + 미니덤프(.dmp) 경량 드라이버 보조 스캔
-- 점수 기반 의심 부품 우선순위 산정
+- 판정 문장은 이번 꺼짐의 코드와 시각에서 만듭니다
 """
 
-from collections import defaultdict
 from datetime import datetime
 import json
 import os
@@ -16,6 +15,7 @@ import subprocess
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.data_loader import load_bugcheck_database, load_known_drivers
+from core.form_factor import classify_form_factor
 from core.driver_advisor import DriverAdvisor
 from core.minidump_analyzer import MinidumpAnalyzer
 from core.sensors import HardwareSensorCollector
@@ -153,6 +153,9 @@ $cpuObj = Get-CimInstance Win32_Processor | Select-Object -First 1
 $gpuObjs = Get-CimInstance Win32_VideoController
 $csObj = Get-CimInstance Win32_ComputerSystem
 $boardObj = Get-CimInstance Win32_BaseBoard | Select-Object -First 1
+$enc = Get-CimInstance Win32_SystemEnclosure | Select-Object -First 1
+$chassis = @()
+if ($enc -and $enc.ChassisTypes) {{ $chassis = @($enc.ChassisTypes) }}
 
 $uptimeHours = $null
 if ($osObj -and $osObj.LastBootUpTime) {{
@@ -175,6 +178,10 @@ $result.SystemInfo = @{{
     CPU = if ($cpuObj) {{ $cpuObj.Name.Trim() }} else {{ "확인 불가" }}
     RAM_GB = if ($csObj -and $csObj.TotalPhysicalMemory) {{ [math]::Round($csObj.TotalPhysicalMemory / 1GB, 1) }} else {{ $null }}
     Mainboard = if ($boardObj) {{ "$($boardObj.Manufacturer) $($boardObj.Product)".Trim() }} else {{ "확인 불가" }}
+    Manufacturer = if ($csObj) {{ $csObj.Manufacturer }} else {{ "" }}
+    Model = if ($csObj) {{ $csObj.Model }} else {{ "" }}
+    PCSystemType = if ($csObj -and $null -ne $csObj.PCSystemType) {{ [int]$csObj.PCSystemType }} else {{ $null }}
+    ChassisTypes = $chassis
     GPUs = $gpuList
 }}
 
@@ -376,6 +383,154 @@ $result | ConvertTo-Json -Depth 5 -Compress
             "service_display_name": service_display_name,
         }
 
+    @staticmethod
+    def _seconds_apart(left: str, right: str) -> Optional[float]:
+        try:
+            a = datetime.strptime(str(left or ""), "%Y-%m-%d %H:%M:%S")
+            b = datetime.strptime(str(right or ""), "%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            return None
+        return abs((a - b).total_seconds())
+
+    @classmethod
+    def _near(cls, when: Optional[str], rows: List[Dict[str, Any]], window_seconds: int = 60) -> List[Dict[str, Any]]:
+        if not when:
+            return []
+        found = []
+        for row in rows:
+            gap = cls._seconds_apart(when, str(row.get("Time") or ""))
+            if gap is not None and gap <= window_seconds:
+                found.append(row)
+        return found
+
+    @staticmethod
+    def _component_from_whea_message(message: str) -> Optional[str]:
+        text = (message or "").lower()
+        if any(key in text for key in ("cpu", "processor", "cache")):
+            return "CPU_OR_MAINBOARD"
+        if any(key in text for key in ("pci", "pcie", "graphics", "gpu")):
+            return "GPU"
+        if any(key in text for key in ("memory", "ram", "dimm")):
+            return "RAM"
+        if any(key in text for key in ("disk", "nvme", "sata", "storage")):
+            return "STORAGE"
+        return None
+
+    @staticmethod
+    def _compose_incident_title(event: Dict[str, Any], notes: List[str]) -> str:
+        when = str(event.get("time") or "").strip()
+        code = str(event.get("bugcheck_code_hex") or "").strip()
+        if event.get("is_user_forced"):
+            base = f"{when} 전원 버튼으로 끈 기록".strip()
+        elif event.get("is_sudden_power_loss"):
+            base = f"{when} 덤프 없는 순간 종료 ({code})".strip()
+        else:
+            name = event.get("name") or event.get("title") or "오류"
+            base = f"{when} {code} {name}".strip()
+        if notes:
+            return base + ". " + ". ".join(notes)
+        return base
+
+    @staticmethod
+    def _support_url_for_driver(links: List[Dict[str, Any]], form_factor: str, driver: Optional[str]) -> Optional[str]:
+        if form_factor == "laptop":
+            for link in links:
+                blob = f"{link.get('name', '')} {link.get('reason', '')}"
+                if "메인보드" in blob or "BIOS" in blob:
+                    url = str(link.get("url") or "")
+                    if url:
+                        return url
+        stem = os.path.splitext(driver or "")[0].lower()
+        for link in links:
+            blob = f"{link.get('name', '')} {link.get('reason', '')}".lower()
+            if stem and stem in blob:
+                return str(link.get("url") or "") or None
+            if any(word in blob for word in ("그래픽", "nvidia", "amd", "intel")):
+                return str(link.get("url") or "") or None
+        return None
+
+    @classmethod
+    def _recommended_action(
+        cls,
+        verdict: str,
+        event: Optional[Dict[str, Any]],
+        form_factor: str,
+        system_info: Dict[str, Any],
+        links: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        """이번 꺼짐에 대한 다음 조치 하나. 기록이 없으면 수리와 교체를 권하지 않습니다."""
+        none = {
+            "kind": "none",
+            "title": "이번 기록에는 수리나 부품 교체를 권하지 않습니다",
+            "detail": "꺼짐·블루스크린·예기치 않은 종료가 없으면 통합 수리와 부품 교체를 제안하지 않습니다.",
+            "task_id": None,
+            "component": None,
+            "support_url": None,
+        }
+        if verdict in ("NOTICE", "HEALTHY", "USER_ACTION") or not event:
+            if verdict == "USER_ACTION":
+                none["title"] = "전원 버튼으로 끈 기록입니다. 수리나 부품 교체를 권하지 않습니다"
+                none["detail"] = "사용자가 전원을 끈 기록이며, 고장 조치로 연결하지 않습니다."
+            return none
+
+        code = int(event.get("bugcheck_code_int") or 0)
+        driver = str(event.get("faulting_driver") or "").lower() or None
+        gpu_drivers = {"nvlddmkm.sys", "amdkmdag.sys", "igdkmd64.sys", "igdkmdn64.sys", "dxgkrnl.sys"}
+        model = " ".join(
+            part for part in (str(system_info.get("Manufacturer") or ""), str(system_info.get("Model") or "")) if part
+        ).strip()
+        if driver in gpu_drivers or code in (0x116, 0x117, 0x119):
+            if form_factor == "laptop":
+                title = "이 노트북 제조사의 그래픽 드라이버 패키지를 설치합니다"
+                detail = "범용 최신 버전이 아니라 이 모델용 패키지입니다."
+                if model:
+                    detail = f"{model} 지원 페이지의 그래픽 패키지입니다. " + detail
+            else:
+                title = "이번 꺼짐의 그래픽 드라이버를 그 장치 제조사 페이지에서 다시 설치합니다"
+                detail = "덤프나 버그체크가 가리킨 그래픽 드라이버가 이번 조치입니다."
+            return {
+                "kind": "oem_driver",
+                "title": title,
+                "detail": detail,
+                "task_id": None,
+                "component": "GPU",
+                "support_url": cls._support_url_for_driver(links, form_factor, driver),
+            }
+        if code in (0x1A, 0x50) and not driver:
+            return {
+                "kind": "memory_diagnostic",
+                "title": "Windows 메모리 진단을 실행합니다",
+                "detail": "메모리 버그체크만 있고 원인 드라이버는 없습니다.",
+                "task_id": None,
+                "component": "RAM",
+                "support_url": None,
+            }
+        category = event.get("category")
+        if category == "SOFTWARE" or (driver and category != "HARDWARE"):
+            return {
+                "kind": "system_file_check",
+                "title": "시스템 파일 검사(SFC)만 실행합니다",
+                "detail": "이번 코드는 소프트웨어 쪽입니다. 통합 수리와 네트워크 초기화는 이번 조치가 아닙니다.",
+                "task_id": "sfc",
+                "component": event.get("component"),
+                "support_url": None,
+            }
+        component = event.get("component") or "UNKNOWN"
+        if form_factor == "laptop" and component == "PSU_OR_POWER":
+            detail = "이 기계는 노트북입니다. 교체용 ATX 파워가 아니라 어댑터·배터리·통풍을 봅니다."
+        elif component == "PSU_OR_POWER":
+            detail = "덤프 없는 순간 종료입니다. 데스크톱이면 전원 공급 장치를 점검합니다."
+        else:
+            detail = "이번 코드가 가리키는 부품만 점검합니다."
+        return {
+            "kind": "hardware_check",
+            "title": "이번 기록의 부품 점검 안내를 엽니다",
+            "detail": detail,
+            "task_id": None,
+            "component": component,
+            "support_url": None,
+        }
+
     def analyze(
         self,
         force_refresh: bool = True,
@@ -397,7 +552,8 @@ $result | ConvertTo-Json -Depth 5 -Compress
         disks = self._ensure_list(self.raw_data.get("Disks"))
         minidumps = self._ensure_list(self.raw_data.get("Minidumps"))
         installed_drivers = self._ensure_list(self.raw_data.get("InstalledDrivers"))
-        system_info = self.raw_data.get("SystemInfo") if isinstance(self.raw_data.get("SystemInfo"), dict) else {}
+        system_info = dict(self.raw_data.get("SystemInfo") or {}) if isinstance(self.raw_data.get("SystemInfo"), dict) else {}
+        system_info["FormFactor"] = classify_form_factor(system_info)
         sensors = self.raw_data.get("Sensors") if isinstance(self.raw_data.get("Sensors"), dict) else {}
         fast_startup_enabled = self.raw_data.get("FastStartup", 0) == 1
 
@@ -493,21 +649,22 @@ $result | ConvertTo-Json -Depth 5 -Compress
                     latest_event["faulting_driver"] = cdb_drv
                     latest_event["driver_info"] = known_drivers.get(cdb_drv.lower())
 
-        hw_score = 0
-        sw_score = 0
-        component_scores: Dict[str, int] = defaultdict(int)
         evidence_list: List[str] = []
 
         if self.raw_data.get("error"):
             evidence_list.append(f"시스템 로그 수집 중 경고가 발생했습니다: {self.raw_data['error']}")
 
+        incident_time = None
+        if latest_event:
+            incident_time = latest_event.get("time")
+        elif unexp_list:
+            incident_time = unexp_list[0].get("Time")
+
         fatal_whea = [w for w in whea_list if self._classify_whea(w) == "fatal"]
         corrected_whea = [w for w in whea_list if self._classify_whea(w) == "corrected"]
         other_whea = [w for w in whea_list if self._classify_whea(w) == "other"]
-        if fatal_whea:
-            hw_score += 15
-            component_scores["CPU_OR_MAINBOARD"] += 15
-            evidence_list.append(f"WHEA-Logger 하드웨어 치명적 에러 감지됨 ({len(fatal_whea)}건)")
+        near_fatal = self._near(incident_time, fatal_whea)
+        near_thermal = self._near(incident_time, thermal_list)
         if corrected_whea:
             evidence_list.append(
                 f"WHEA-Logger 복구된 오류 {len(corrected_whea)}건 "
@@ -518,73 +675,43 @@ $result | ConvertTo-Json -Depth 5 -Compress
                 f"WHEA-Logger 참고 기록 {len(other_whea)}건 "
                 "(치명 오류로 확인되지 않아 하드웨어 결함으로 보지 않습니다)"
             )
+        if near_fatal:
+            evidence_list.append(f"이번 꺼짐 시각(±60초)의 WHEA 치명 오류 {len(near_fatal)}건")
+        elif fatal_whea and incident_time:
+            evidence_list.append("WHEA 치명 기록은 있으나 이번 꺼짐 시각과 60초보다 멀리 있어 원인으로 보지 않습니다")
+        elif fatal_whea:
+            evidence_list.append(f"WHEA-Logger 치명 오류 {len(fatal_whea)}건. 꺼짐 기록은 따로 없습니다")
 
-        if thermal_list:
-            hw_score += 14
-            component_scores["CPU_OR_MAINBOARD"] += 14
-            evidence_list.append(f"과열 긴급 셧다운(Kernel-Power Event ID 86) 감지됨 ({len(thermal_list)}건)")
+        if near_thermal:
+            evidence_list.append("이번 꺼짐 시각(±60초)의 과열 긴급 셧다운(Event ID 86)")
+        elif thermal_list and not incident_time:
+            evidence_list.append(f"과열 긴급 셧다운(Kernel-Power Event ID 86) {len(thermal_list)}건")
 
-        # 실시간 온도/전압 센서 경고 반영
         for sw in sensors.get("warnings", []) if isinstance(sensors, dict) else []:
-            sev = sw.get("severity", "WARNING")
-            comp = sw.get("component", "CPU_OR_MAINBOARD")
-            pts = 8 if sev == "CRITICAL" else 4
-            hw_score += pts
-            component_scores[comp] += pts
-            evidence_list.append(f"[실시간 센서 {sev}] {sw.get('message', '')}")
+            evidence_list.append(
+                f"[지금 측정 {sw.get('severity', 'WARNING')}] {sw.get('message', '')} "
+                "(꺼짐 시각의 온도·전압은 아닙니다)"
+            )
 
         unhealthy_disks = [d for d in disks if d.get("HealthStatus", "Healthy") not in ("Healthy", "OK")]
         if unhealthy_disks:
-            hw_score += 12
-            component_scores["STORAGE"] += 12
-            evidence_list.append(f"디스크 하드웨어 결함 감지: {unhealthy_disks[0].get('FriendlyName')}")
+            evidence_list.append(f"디스크 상태 이상: {unhealthy_disks[0].get('FriendlyName')}")
 
         if unexp_list:
-            evidence_list.append(f"예기치 않은 시스템 종료 기록(Event ID 6008) {len(unexp_list)}건 감지됨")
-            if not events_timeline:
-                hw_score += 6
-                component_scores["PSU_OR_POWER"] += 6
+            evidence_list.append(f"예기치 않은 시스템 종료 기록(Event ID 6008) {len(unexp_list)}건")
 
         if latest_event:
-            cat = latest_event["category"]
-            b_int = latest_event["bugcheck_code_int"]
-            comp = latest_event["component"]
-            f_driver = latest_event["faulting_driver"]
-
-            if latest_event["is_sudden_power_loss"]:
-                # BugCheck 0x0(HARDWARE/PSU_OR_POWER) 중복 가산을 방지하고 단일 가중치(+12) 부여
-                hw_score += 12
-                component_scores["PSU_OR_POWER"] += 12
-                evidence_list.append("블루스크린 없이 전원이 픽 꺼짐 (파워서플라이 전력 차단 또는 과열 셧다운 의심)")
-            elif cat == "HARDWARE":
-                hw_score += 10
-                component_scores[comp] += 10
-                evidence_list.append(f"최근 이벤트가 하드웨어 결함형 오류({latest_event['title']})입니다.")
-            elif cat == "SOFTWARE":
-                sw_score += 10
-                component_scores[comp] += 8
-                evidence_list.append(f"최근 이벤트가 소프트웨어/드라이버 오류({latest_event['title']})입니다.")
-            elif cat == "COMPLEX":
-                if b_int in (0x116, 0x117, 0x119):
-                    component_scores["GPU"] += 10
-                    sw_score += 6
-                    hw_score += 4
-                    evidence_list.append("그래픽카드 드라이버 응답 대기 초과(TDR). 드라이버 충돌 또는 GPU 노후화/과열.")
-                elif b_int in (0x1A, 0x50):
-                    component_scores["RAM"] += 10
-                    hw_score += 7
-                    sw_score += 3
-                    evidence_list.append("메모리 관리자 오류. 램 슬롯 접촉 불량 또는 램 불량 가능성 높음.")
-                else:
-                    component_scores[comp] += 6
-                    sw_score += 5
-                    hw_score += 5
-
-            if f_driver:
-                src = "미니덤프 cdb 심층 스택 분석" if minidump_driver == f_driver else "이벤트 로그"
-                evidence_list.append(f"충돌 유발 드라이버 감지 ({src}): {f_driver}")
-                if latest_event.get("driver_info"):
-                    component_scores[latest_event["driver_info"].get("component", "DRIVER")] += 5
+            if latest_event["is_user_forced"]:
+                evidence_list.append(f"{latest_event['time']} 전원 버튼으로 끈 기록")
+            elif latest_event["is_sudden_power_loss"]:
+                evidence_list.append(f"{latest_event['time']} 덤프 없는 순간 종료 ({latest_event['bugcheck_code_hex']})")
+            else:
+                evidence_list.append(
+                    f"{latest_event['time']} {latest_event['bugcheck_code_hex']} {latest_event['name']}"
+                )
+            if latest_event.get("faulting_driver"):
+                src = "미니덤프" if minidump_driver == latest_event["faulting_driver"] else "이벤트 로그"
+                evidence_list.append(f"이 기록의 원인 드라이버 ({src}): {latest_event['faulting_driver']}")
 
         if minidump_analysis and minidump_analysis.get("header"):
             hdr = minidump_analysis["header"]
@@ -593,7 +720,6 @@ $result | ConvertTo-Json -Depth 5 -Compress
                 f"OS Build {hdr.get('os_build')} ({hdr.get('architecture')})"
             )
 
-        # 드라이버 버전·연식 기반 구버전 경고 및 공식 제조사 지원 링크 매칭
         cdb_avail = bool(
             (minidump_analysis or {}).get("cdb_available")
             if minidump_analysis is not None
@@ -608,77 +734,15 @@ $result | ConvertTo-Json -Depth 5 -Compress
             cdb_available=cdb_avail,
         )
         for dw in driver_audit.get("warnings", []):
-            if dw.get("severity") == "WARNING":
-                sw_score += 2
-                evidence_list.append(
-                    f"[구버전 드라이버 경고] {dw.get('device_name')}: {dw.get('reason')}"
-                )
+            evidence_list.append(
+                f"[드라이버 참고] {dw.get('device_name')}: {dw.get('reason')}"
+            )
 
         if fast_startup_enabled:
-            evidence_list.append("Windows '빠른 시작 켜기'가 활성화되어 있어 드라이버 절전 복귀 오류 발생 가능성이 있습니다.")
+            evidence_list.append("Windows '빠른 시작 켜기'가 켜져 있습니다. 이것만으로 고장 판정을 내리지는 않습니다.")
 
         if not evidence_list:
             evidence_list.append("최근 비정상 종료나 치명적 시스템 오류가 감지되지 않았습니다.")
-
-        primary_component = (
-            max(component_scores.items(), key=lambda kv: kv[1])[0]
-            if component_scores
-            else "UNKNOWN"
-        )
-
-        critical_sensors = [
-            sw for sw in (sensors.get("warnings") or [])
-            if isinstance(sw, dict) and sw.get("severity") == "CRITICAL"
-        ]
-        has_hard_failure = bool(
-            events_timeline
-            or unexp_list
-            or minidumps
-            or thermal_list
-            or unhealthy_disks
-            or fatal_whea
-            or critical_sensors
-        )
-        has_advisory = bool(
-            corrected_whea
-            or other_whea
-            or driver_audit.get("warnings")
-            or (sensors.get("warnings") if isinstance(sensors, dict) else None)
-        )
-
-        # 꺼짐·덤프·치명 오류가 없으면 구버전 드라이버나 복구된 WHEA만으로 빨간 결함 판정을 내리지 않습니다.
-        if not has_hard_failure and has_advisory:
-            verdict = "NOTICE"
-            verdict_title = "비정상 종료 기록 없음. 드라이버·복구된 오류는 참고 항목입니다"
-            confidence = "참고"
-            primary_component = "UNKNOWN"
-        elif hw_score > sw_score:
-            verdict = "HARDWARE"
-            verdict_title = "하드웨어 부품 이상 또는 전력 공급 결함 의심"
-            confidence = "높음" if hw_score >= 15 else "보통"
-        elif sw_score > hw_score:
-            verdict = "SOFTWARE"
-            verdict_title = "소프트웨어 충돌, 드라이버 오류 또는 시스템 손상"
-            confidence = "높음" if sw_score >= 10 else "보통"
-        elif latest_event and latest_event["is_user_forced"]:
-            verdict = "USER_ACTION"
-            verdict_title = "사용자에 의한 강제 전원 끄기"
-            confidence = "높음"
-        elif not has_hard_failure:
-            verdict = "HEALTHY"
-            verdict_title = "최근 비정상 꺼짐 이력이 감지되지 않음"
-            confidence = "높음"
-        else:
-            verdict = "COMPLEX"
-            verdict_title = "소프트웨어 및 하드웨어 복합 요인"
-            confidence = "보통"
-
-        if verdict in ("NOTICE", "HEALTHY", "USER_ACTION"):
-            is_hardware_fault = False
-            is_software_fault = verdict == "HEALTHY" and bool(fast_startup_enabled)
-        else:
-            is_hardware_fault = (verdict in ("HARDWARE", "COMPLEX") or hw_score >= 5)
-            is_software_fault = (verdict in ("SOFTWARE", "COMPLEX") or sw_score >= 4 or fast_startup_enabled)
 
         incident_names = self._build_incident_names(
             latest_event=latest_event,
@@ -686,6 +750,150 @@ $result | ConvertTo-Json -Depth 5 -Compress
             unexp_list=unexp_list,
             known_drivers=known_drivers,
         )
+
+        action_event = latest_event
+        notes: List[str] = []
+        if latest_event:
+            if near_fatal:
+                hinted = self._component_from_whea_message(str(near_fatal[0].get("Message") or ""))
+                if hinted:
+                    latest_event["component"] = hinted
+                notes.append("같은 시각의 WHEA 치명 오류")
+            if near_thermal and not latest_event.get("is_user_forced"):
+                if latest_event.get("component") in ("PSU_OR_POWER", "UNKNOWN", None):
+                    latest_event["component"] = "CPU_OR_MAINBOARD"
+                notes.append("같은 시각의 과열 셧다운 기록")
+            if incident_names.get("process_name"):
+                notes.append(f"프로세스 {incident_names['process_name']}")
+            if latest_event.get("is_user_forced"):
+                verdict = "USER_ACTION"
+            else:
+                verdict = {
+                    "HARDWARE": "HARDWARE",
+                    "SOFTWARE": "SOFTWARE",
+                    "COMPLEX": "COMPLEX",
+                    "USER_ACTION": "USER_ACTION",
+                }.get(latest_event.get("category"), "COMPLEX")
+            verdict_title = self._compose_incident_title(latest_event, notes)
+            confidence = "기록"
+            primary_component = latest_event.get("component") or "UNKNOWN"
+        elif minidump_analysis and (minidump_analysis.get("header") or minidump_analysis.get("faulting_driver")):
+            header = minidump_analysis.get("header") or {}
+            try:
+                code_int = int(str(header.get("bugcheck_code_hex") or "0"), 16)
+            except ValueError:
+                code_int = 0
+            info = bugcheck_db.get(code_int) or {}
+            action_event = {
+                "time": None,
+                "bugcheck_code_int": code_int,
+                "bugcheck_code_hex": header.get("bugcheck_code_hex") or f"0x{code_int:08X}",
+                "name": info.get("name") or "미니덤프",
+                "title": info.get("title") or "미니덤프",
+                "category": info.get("category") or "COMPLEX",
+                "component": info.get("component") or "UNKNOWN",
+                "faulting_driver": minidump_analysis.get("faulting_driver"),
+                "is_user_forced": False,
+                "is_sudden_power_loss": False,
+            }
+            verdict = {
+                "HARDWARE": "HARDWARE",
+                "SOFTWARE": "SOFTWARE",
+                "COMPLEX": "COMPLEX",
+            }.get(action_event["category"], "COMPLEX")
+            verdict_title = self._compose_incident_title(action_event, notes)
+            confidence = "기록"
+            primary_component = action_event["component"]
+        elif unexp_list:
+            when = str(unexp_list[0].get("Time") or "")
+            action_event = {
+                "time": when,
+                "bugcheck_code_int": 0,
+                "bugcheck_code_hex": "0x00000000",
+                "name": "순간 종료",
+                "category": "HARDWARE",
+                "component": "PSU_OR_POWER",
+                "faulting_driver": None,
+                "is_user_forced": False,
+                "is_sudden_power_loss": True,
+            }
+            verdict = "HARDWARE"
+            verdict_title = f"{when} 예기치 않은 종료 (6008). 덤프 없는 순간 종료".strip()
+            confidence = "기록"
+            primary_component = "PSU_OR_POWER"
+        elif thermal_list:
+            when = str(thermal_list[0].get("Time") or "")
+            action_event = {
+                "time": when,
+                "bugcheck_code_int": 0,
+                "bugcheck_code_hex": "",
+                "name": "과열 긴급 셧다운",
+                "category": "HARDWARE",
+                "component": "CPU_OR_MAINBOARD",
+                "faulting_driver": None,
+                "is_user_forced": False,
+                "is_sudden_power_loss": False,
+            }
+            verdict = "HARDWARE"
+            verdict_title = f"{when} 과열 긴급 셧다운 (Event 86)".strip()
+            confidence = "기록"
+            primary_component = "CPU_OR_MAINBOARD"
+        elif fatal_whea:
+            hinted = self._component_from_whea_message(str(fatal_whea[0].get("Message") or "")) or "CPU_OR_MAINBOARD"
+            when = str(fatal_whea[0].get("Time") or "")
+            action_event = {
+                "time": when,
+                "bugcheck_code_int": 0,
+                "bugcheck_code_hex": "",
+                "name": "WHEA 치명 오류",
+                "category": "HARDWARE",
+                "component": hinted,
+                "faulting_driver": None,
+                "is_user_forced": False,
+                "is_sudden_power_loss": False,
+            }
+            verdict = "HARDWARE"
+            verdict_title = f"{when} WHEA 치명 오류".strip()
+            confidence = "기록"
+            primary_component = hinted
+        elif unhealthy_disks:
+            action_event = {
+                "time": None,
+                "bugcheck_code_int": 0,
+                "bugcheck_code_hex": "",
+                "name": "디스크 상태 이상",
+                "category": "HARDWARE",
+                "component": "STORAGE",
+                "faulting_driver": None,
+                "is_user_forced": False,
+                "is_sudden_power_loss": False,
+            }
+            verdict = "HARDWARE"
+            verdict_title = f"디스크 상태 이상: {unhealthy_disks[0].get('FriendlyName')}"
+            confidence = "기록"
+            primary_component = "STORAGE"
+        elif corrected_whea or other_whea or driver_audit.get("warnings") or (sensors.get("warnings") if isinstance(sensors, dict) else None):
+            verdict = "NOTICE"
+            verdict_title = "비정상 종료 기록 없음. 드라이버·복구된 오류·지금 측정값은 참고 항목입니다"
+            confidence = "참고"
+            primary_component = "UNKNOWN"
+        else:
+            verdict = "HEALTHY"
+            verdict_title = "최근 비정상 꺼짐 이력이 감지되지 않음"
+            confidence = "높음"
+            primary_component = "UNKNOWN"
+
+        recommended_action = self._recommended_action(
+            verdict,
+            action_event,
+            system_info.get("FormFactor") or "unknown",
+            system_info,
+            driver_audit.get("official_links") or [],
+        )
+        if recommended_action.get("component") and verdict not in ("NOTICE", "HEALTHY", "USER_ACTION"):
+            primary_component = recommended_action["component"]
+        is_hardware_fault = recommended_action.get("kind") == "hardware_check"
+        is_software_fault = recommended_action.get("kind") in ("system_file_check", "oem_driver")
 
         result = {
             "timestamp": now.strftime("%Y-%m-%d %H:%M:%S"),
@@ -695,6 +903,7 @@ $result | ConvertTo-Json -Depth 5 -Compress
             "primary_component": primary_component,
             "is_hardware_fault": is_hardware_fault,
             "is_software_fault": is_software_fault,
+            "recommended_action": recommended_action,
             "latest_event": latest_event,
             "incident_names": incident_names,
             "events_timeline": events_timeline,

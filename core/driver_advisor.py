@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 
 from core.data_loader import load_driver_policies, load_known_drivers
+from core.form_factor import classify_form_factor
 
 
 def is_safe_https_url(url: str) -> bool:
@@ -192,9 +193,14 @@ class DriverAdvisor:
             display_ver = raw_ver
             reasons: List[str] = []
             severity = "INFO"
+            laptop = classify_form_factor(system_info) == "laptop"
 
-            # GPU 버전 기준선 검사
-            if dev_class == "DISPLAY" and vendor_key in gpu_baselines:
+            if laptop and dev_class == "DISPLAY":
+                reasons.append(
+                    "노트북 그래픽 드라이버는 이 모델의 제조사 패키지 기준입니다. "
+                    "범용 최소 버전이나 날짜만으로 고장으로 보지 않습니다."
+                )
+            elif dev_class == "DISPLAY" and vendor_key in gpu_baselines:
                 base = gpu_baselines[vendor_key]
                 min_ver = str(base.get("min_version") or "")
                 compare_ver = normalize_nvidia_version(raw_ver) if vendor_key == "nvidia" else raw_ver
@@ -206,9 +212,14 @@ class DriverAdvisor:
 
             # 드라이버 연식(Age) 기준 검사 (Microsoft 기본 내장 비-GPU 드라이버 제외)
             threshold_days = int(age_thresholds.get(dev_class, 730))
-            if age_days is not None and age_days > threshold_days and not (is_inbox_ms and dev_class != "DISPLAY"):
+            if (
+                not (laptop and dev_class == "DISPLAY")
+                and age_days is not None
+                and age_days > threshold_days
+                and not (is_inbox_ms and dev_class != "DISPLAY")
+            ):
                 if severity != "WARNING":
-                    severity = "WARNING" if dev_class == "DISPLAY" else "INFO"
+                    severity = "INFO"
                 years_txt = f"{age_days // 365}년 이상" if age_days >= 365 else f"{age_days}일 경과"
                 reasons.append(f"드라이버 배포일({drv_date_str[:10]}) 기준 {years_txt} 경과")
 
@@ -241,7 +252,12 @@ class DriverAdvisor:
             if vkey:
                 _add_vendor_link(vkey, f"그래픽카드({g_name}) 공식 드라이버")
                 # installed_drivers에 DISPLAY가 비어 있었을 때 GPU 버전 기준선 보조 검사
-                if not any(w.get("device_class") == "DISPLAY" for w in warnings) and vkey in gpu_baselines and g_ver:
+                if (
+                    classify_form_factor(system_info) != "laptop"
+                    and not any(w.get("device_class") == "DISPLAY" for w in warnings)
+                    and vkey in gpu_baselines
+                    and g_ver
+                ):
                     min_ver = str(gpu_baselines[vkey].get("min_version") or "")
                     c_ver = normalize_nvidia_version(g_ver) if vkey == "nvidia" else g_ver
                     if min_ver and c_ver and compare_versions(c_ver, min_ver) < 0:
@@ -297,6 +313,6 @@ class DriverAdvisor:
 
         return {
             "warnings": warnings,
-            "outdated_count": len(warnings),
+            "outdated_count": sum(1 for w in warnings if w.get("severity") == "WARNING"),
             "official_links": list(links_map.values()),
         }

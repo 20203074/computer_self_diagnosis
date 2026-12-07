@@ -15,6 +15,7 @@ import webbrowser
 from core.analyzer import SystemShutdownAnalyzer
 from core.data_loader import load_analysis_cache, save_analysis_cache
 from core.driver_advisor import is_safe_https_url
+from core.form_factor import classify_form_factor
 from core.hardware_advisor import (
     get_hardware_advice,
     get_hardware_menu_items,
@@ -28,6 +29,7 @@ from core.repair_engine import (
     interrupt_risk_from_status,
     is_admin,
     launch_rollback_to_restore_point,
+    parse_applied_change,
     parse_restore_point_marker,
     run_elevated_task_isolated,
 )
@@ -52,15 +54,23 @@ class AppController:
         self._cancel_event = threading.Event()
         self._cancel_file: Optional[Path] = None
         self._restore_point_seq: Optional[int] = None
+        self._applied_changes: set = set()
         self._repair_risky = False
         self.closing_for_shutdown = False
         self.use_online_symbols: bool = True
 
         self._refresh_hardware_menu_maps()
 
+    def _form_factor(self) -> str:
+        info = (self.current_analysis or {}).get("system_info") or {}
+        stored = info.get("FormFactor")
+        if stored in ("laptop", "desktop", "unknown"):
+            return str(stored)
+        return classify_form_factor(info)
+
     def _refresh_hardware_menu_maps(self) -> None:
         # 드롭다운 레이블 <-> 내부 부품 키 양방향 매핑
-        self._hw_menu_items: List[Tuple[str, str]] = get_hardware_menu_items()
+        self._hw_menu_items: List[Tuple[str, str]] = get_hardware_menu_items(self._form_factor())
         self._key_to_label: Dict[str, str] = dict(self._hw_menu_items)
         self._label_to_key: Dict[str, str] = {lbl: key for key, lbl in self._hw_menu_items}
 
@@ -158,6 +168,7 @@ class AppController:
     # 하드웨어 가이드 매핑 (드롭다운-본문 일관성 보장)
     # ------------------------------------------------------------------
     def get_hardware_dropdown_labels(self) -> List[str]:
+        self._refresh_hardware_menu_maps()
         return [label for _, label in self._hw_menu_items]
 
     def get_hardware_label_for_component(self, component_key: str) -> str:
@@ -166,12 +177,12 @@ class AppController:
 
     def get_hardware_guide_by_label(self, label: str) -> Tuple[str, Dict[str, Any]]:
         key = self._label_to_key.get(label, "PSU_OR_POWER")
-        return key, get_hardware_advice(key)
+        return key, get_hardware_advice(key, self._form_factor())
 
     def get_hardware_guide_by_component(self, component_key: str) -> Tuple[str, str, Dict[str, Any]]:
         resolved = resolve_hardware_key(component_key)
         label = self.get_hardware_label_for_component(resolved)
-        return resolved, label, get_hardware_advice(resolved)
+        return resolved, label, get_hardware_advice(resolved, self._form_factor())
 
     # ------------------------------------------------------------------
     # 빠른 시작 상태 확인
@@ -211,15 +222,12 @@ class AppController:
         self._cancel_event.clear()
         self._cancel_file = None
         self._restore_point_seq = None
+        self._applied_changes = set()
         self._repair_risky = task_id in RISKY_TASK_IDS
         self.repair_engine.reset_cancel()
 
         def _observe(text: str) -> None:
-            seq = parse_restore_point_marker(text)
-            if seq:
-                self._restore_point_seq = seq
-            if interrupt_risk_from_status(text):
-                self._repair_risky = True
+            self.note_repair_output(text)
 
         def _log(msg: str) -> None:
             _observe(msg)
@@ -291,8 +299,16 @@ class AppController:
         seq = parse_restore_point_marker(text)
         if seq:
             self._restore_point_seq = seq
+        applied = parse_applied_change(text)
+        if applied:
+            self._applied_changes.add(applied)
         if interrupt_risk_from_status(text):
             self._repair_risky = True
+
+    @property
+    def can_rollback_applied_changes(self) -> bool:
+        """빠른 시작 끄기 또는 네트워크 변경이 이미 적용됐고, 복원 지점 번호가 있을 때."""
+        return self._restore_point_seq is not None and bool(self._applied_changes)
 
     def stop_repair_for_shutdown(self) -> None:
         """창이 닫힐 때 수리 자식 프로세스가 남지 않도록 중단 신호를 보냅니다."""

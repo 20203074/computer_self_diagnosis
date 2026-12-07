@@ -18,11 +18,15 @@ class DiagnosisTab:
         on_go_repair: Callable[[], None],
         on_open_url: Optional[Callable[[str], bool]] = None,
         on_toggle_symbols: Optional[Callable[[bool], None]] = None,
+        on_memory_test: Optional[Callable[[], None]] = None,
     ):
         self.parent = parent
         self.fonts = fonts
         self.on_open_url = on_open_url
         self.on_toggle_symbols = on_toggle_symbols
+        self.on_memory_test = on_memory_test
+        self._on_go_repair = on_go_repair
+        self._on_go_hardware = on_go_hardware
         self._build(on_go_hardware, on_go_repair)
 
     def _build(self, on_go_hardware: Callable[[], None], on_go_repair: Callable[[], None]):
@@ -94,6 +98,16 @@ class DiagnosisTab:
         )
         self.lbl_incident.pack(anchor="w", pady=(0, 3))
 
+        self.lbl_action = ctk.CTkLabel(
+            v_inner,
+            text="",
+            font=self.fonts["normal"],
+            text_color=COLORS["text_primary"],
+            wraplength=920,
+            justify="left",
+        )
+        self.lbl_action.pack(anchor="w", pady=(0, 3))
+
         # 시스템 사양 요약 바
         self.lbl_sys_specs = ctk.CTkLabel(
             v_inner,
@@ -124,7 +138,7 @@ class DiagnosisTab:
         self.card_stat1 = self._create_stat_card(stats_frame, 0, "최근 24시간 꺼짐", "- 회", COLORS["danger_soft"])
         self.card_stat2 = self._create_stat_card(stats_frame, 1, "최근 7일간 꺼짐", "- 회", COLORS["warning"])
         self.card_stat3 = self._create_stat_card(stats_frame, 2, "미니덤프 (크래시)", "- 개", COLORS["accent"])
-        self.card_stat4 = self._create_stat_card(stats_frame, 3, "드라이버 점검 경고", "- 건", COLORS["warning_text"])
+        self.card_stat4 = self._create_stat_card(stats_frame, 3, "드라이버 참고", "- 건", COLORS["text_muted"])
 
         # 세부 근거 및 공식 제조사 지원 링크
         detail_frame = ctk.CTkFrame(self.parent, fg_color=COLORS["surface"], corner_radius=10)
@@ -176,7 +190,7 @@ class DiagnosisTab:
         )
         self.btn_go_hw.pack(side="left", padx=(0, 10))
 
-        ctk.CTkButton(
+        self.btn_go_repair = ctk.CTkButton(
             action_bar,
             text="🚀 소프트웨어 자동 수리 탭으로 이동",
             font=self.fonts["bold"],
@@ -184,7 +198,8 @@ class DiagnosisTab:
             hover_color=COLORS["success_hover"],
             height=38,
             command=on_go_repair,
-        ).pack(side="left")
+        )
+        self.btn_go_repair.pack(side="left")
 
     @staticmethod
     def _format_incident_names(incident: dict) -> str:
@@ -207,6 +222,72 @@ class DiagnosisTab:
         else:
             lines.append("원인 드라이버: 이 기록에는 없습니다")
         return "\n".join(lines)
+
+    def _apply_action_buttons(self, kind: str, action: dict, comp: str):
+        """기록이 없으면 수리·교체를 권하지 않고, 있으면 그 조치 하나만 강조합니다."""
+        self.btn_go_hw.configure(command=self._on_go_hardware)
+        self.btn_go_repair.configure(command=self._on_go_repair)
+        if kind == "hardware_check":
+            self.btn_go_hw.configure(
+                text=f"이번 조치: {comp} 점검 안내",
+                fg_color=COLORS["danger"],
+                hover_color=COLORS["danger_hover"],
+            )
+            self.btn_go_repair.configure(
+                text="통합 수리는 이번 조치가 아닙니다",
+                fg_color=COLORS["secondary"],
+                hover_color=COLORS["secondary_hover"],
+            )
+            return
+        if kind == "oem_driver":
+            url = action.get("support_url") or ""
+            self.btn_go_hw.configure(
+                text="부품 교체는 이번 조치가 아닙니다",
+                fg_color=COLORS["secondary"],
+                hover_color=COLORS["secondary_hover"],
+            )
+            self.btn_go_repair.configure(
+                text="이번 조치: 제조사 드라이버 페이지",
+                fg_color=COLORS["success"],
+                hover_color=COLORS["success_hover"],
+                command=lambda u=url: self.on_open_url(u) if u and self.on_open_url else self._on_go_repair(),
+            )
+            return
+        if kind == "memory_diagnostic":
+            self.btn_go_hw.configure(
+                text="램 교체는 이번 조치가 아닙니다",
+                fg_color=COLORS["secondary"],
+                hover_color=COLORS["secondary_hover"],
+            )
+            self.btn_go_repair.configure(
+                text="이번 조치: Windows 메모리 진단",
+                fg_color=COLORS["success"],
+                hover_color=COLORS["success_hover"],
+                command=self.on_memory_test or self._on_go_repair,
+            )
+            return
+        if kind == "system_file_check":
+            self.btn_go_hw.configure(
+                text="부품 교체는 이번 조치가 아닙니다",
+                fg_color=COLORS["secondary"],
+                hover_color=COLORS["secondary_hover"],
+            )
+            self.btn_go_repair.configure(
+                text="이번 조치: 시스템 파일 검사",
+                fg_color=COLORS["success"],
+                hover_color=COLORS["success_hover"],
+            )
+            return
+        self.btn_go_hw.configure(
+            text="부품 교체 제안 없음",
+            fg_color=COLORS["secondary"],
+            hover_color=COLORS["secondary_hover"],
+        )
+        self.btn_go_repair.configure(
+            text="자동 수리 제안 없음",
+            fg_color=COLORS["secondary"],
+            hover_color=COLORS["secondary_hover"],
+        )
 
     def _on_symbol_toggle(self):
         if self.on_toggle_symbols:
@@ -267,24 +348,12 @@ class DiagnosisTab:
         self.lbl_v_badge.configure(text=badge_tpl.format(conf=conf), fg_color=badge_color)
         self.lbl_v_title.configure(text=f"{v_title} (캐시 불러옴)" if from_cache else v_title)
 
-        if verdict == "HARDWARE":
-            self.btn_go_hw.configure(
-                text=f"🛒 의심 부품 [{comp}] 교체 가이드 보기 ->",
-                fg_color=COLORS["danger"],
-                hover_color=COLORS["danger_hover"],
-            )
-        elif verdict in ("NOTICE", "HEALTHY"):
-            self.btn_go_hw.configure(
-                text="하드웨어 교체 가이드 (현재 교체 근거 없음)",
-                fg_color=COLORS["secondary"],
-                hover_color=COLORS["secondary_hover"],
-            )
-        else:
-            self.btn_go_hw.configure(
-                text="🛒 의심 하드웨어 부품 교체 가이드 보기",
-                fg_color=COLORS["danger"],
-                hover_color=COLORS["danger_hover"],
-            )
+        action = data.get("recommended_action") or {}
+        kind = action.get("kind") or "none"
+        self.lbl_action.configure(text=f"다음 조치: {action.get('title', '')}\n{action.get('detail', '')}".strip())
+        self._apply_action_buttons(kind, action, comp)
+
+        self.card_stat4.configure(text_color=COLORS["text_muted"])
 
         latest = data.get("latest_event")
         if latest:

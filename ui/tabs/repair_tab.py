@@ -26,6 +26,7 @@ class RepairTab:
         self.schedule_ui = schedule_ui
         self.on_rescan_needed = on_rescan_needed
         self._repair_buttons: List[ctk.CTkButton] = []
+        self._full_button_enabled = False
         self._build()
 
     def _build(self):
@@ -60,10 +61,10 @@ class RepairTab:
 
         self.btn_full_repair = ctk.CTkButton(
             btn_row,
-            text="🚀 원클릭 통합 시스템 자동 수리 시작 (추천)",
+            text="통합 시스템 수리 (이번 꺼짐과 연결되지 않음)",
             font=self.fonts["header"],
-            fg_color=COLORS["action_blue"],
-            hover_color=COLORS["action_blue_hover"],
+            fg_color=COLORS["secondary"],
+            hover_color=COLORS["secondary_hover"],
             height=44,
             command=lambda: self._trigger_repair_task("full_repair"),
         )
@@ -168,6 +169,44 @@ class RepairTab:
         )
         self.txt_repair_log.pack(fill="both", expand=True, padx=16, pady=(0, 10))
 
+    def sync_recommendation(self, data: dict):
+        """진단이 가리키는 조치만 강조합니다. 기록이 없으면 통합 수리를 추천하지 않습니다."""
+        action = (data or {}).get("recommended_action") or {}
+        kind = action.get("kind") or "none"
+        task_id = action.get("task_id") or "full_repair"
+        if kind == "system_file_check":
+            self._full_button_enabled = True
+            self.btn_full_repair.configure(
+                state="normal",
+                text="이번 조치: 시스템 파일 검사 (SFC)",
+                fg_color=COLORS["action_blue"],
+                hover_color=COLORS["action_blue_hover"],
+                command=lambda: self._trigger_repair_task(task_id),
+            )
+        elif kind == "memory_diagnostic":
+            self._full_button_enabled = True
+            self.btn_full_repair.configure(
+                state="normal",
+                text="이번 조치: Windows 메모리 진단",
+                fg_color=COLORS["action_blue"],
+                hover_color=COLORS["action_blue_hover"],
+                command=self._do_schedule_memtest,
+            )
+        else:
+            self._full_button_enabled = False
+            label = (
+                "꺼짐 기록이 없어 통합 수리를 권하지 않습니다"
+                if kind == "none"
+                else "이번 기록의 조치는 통합 수리가 아닙니다"
+            )
+            self.btn_full_repair.configure(
+                state="disabled",
+                text=label,
+                fg_color=COLORS["secondary"],
+                hover_color=COLORS["secondary_hover"],
+                command=lambda: self._trigger_repair_task("full_repair"),
+            )
+
     def sync_fast_startup_label(self):
         if self.controller.is_fast_startup_enabled():
             self.btn_fast_toggle.configure(text="빠른 시작 켜기 끄기 (현재: 켜짐)")
@@ -178,6 +217,8 @@ class RepairTab:
         state = "normal" if enabled else "disabled"
         for btn in self._repair_buttons:
             btn.configure(state=state)
+        if enabled and not self._full_button_enabled:
+            self.btn_full_repair.configure(state="disabled")
         self.btn_cancel_repair.configure(state="disabled" if enabled else "normal")
 
     def _trigger_repair_task(self, task_id: str):
