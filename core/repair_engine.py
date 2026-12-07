@@ -62,7 +62,38 @@ else:  # pragma: no cover
 from core.data_loader import get_base_dir
 
 PROGRESS_PREFIX = "@@PROGRESS:"
+RESTORE_POINT_MARK = "@@RESTOREPOINT|"
+RESTORE_POINT_DESCRIPTION = "PC꺼짐해결사_수리전_자동복원지점"
+RISKY_TASK_IDS = frozenset({"dism", "sfc", "clean_update_cache", "reset_network"})
 _DISM_BAR_RE = re.compile(r"^\[[=\s]*(\d+(?:\.\d+)?)%[=\s]*\]$")
+_RISKY_STATUS_MARKERS = (
+    "RestoreHealth",
+    "시스템 무결성 파일",
+    "시스템 파일 복구 (SFC)",
+    "sfc.exe /scannow",
+    "캐시 정리",
+    "업데이트 임시 캐시",
+    "네트워크 스택 초기화",
+    "네트워크 커널",
+    "winsock reset",
+)
+
+
+def interrupt_risk_from_status(text: str) -> bool:
+    """진행 문구가 중간에 끊기면 시스템 상태가 남을 수 있는 단계인지 판별합니다."""
+    blob = text or ""
+    return any(marker in blob for marker in _RISKY_STATUS_MARKERS)
+
+
+def parse_restore_point_marker(line: str) -> Optional[int]:
+    """로그에서 이번 수리가 만든 복원 지점 번호만 꺼냅니다."""
+    if RESTORE_POINT_MARK not in (line or ""):
+        return None
+    match = re.search(r"@@RESTOREPOINT\|(\d+)", line)
+    if not match:
+        return None
+    seq = int(match.group(1))
+    return seq if seq > 0 else None
 
 
 # 화이트리스트 기반 허용 수리 작업 정의 (명령어 투명성 미리보기 포함)
@@ -161,11 +192,11 @@ def build_elevated_worker_launch_spec(task_id: str, log_file: Path) -> Tuple[str
 
     if getattr(sys, "frozen", False):
         executable = sys.executable
-        params = f'--run-task "{task_id}" --log-file "{log_str}"'
+        params = f'--run-task "{task_id}" --log-file "{log_str}" --parent-pid {os.getpid()}'
     else:
         executable = sys.executable
         main_script = str(get_base_dir() / "main.py")
-        params = f'"{main_script}" --run-task "{task_id}" --log-file "{log_str}"'
+        params = f'"{main_script}" --run-task "{task_id}" --log-file "{log_str}" --parent-pid {os.getpid()}'
 
     return executable, params, base_dir
 
@@ -249,6 +280,52 @@ def _is_process_exited(h_process: Optional[int]) -> bool:
         return False
 
 
+def watch_parent_and_cancel(parent_pid: int, engine: "SoftwareRepairEngine") -> None:
+    """창 프로세스가 끝나면 승격 워커가 자식 수리 명령을 스스로 멈춥니다."""
+    if parent_pid <= 0 or parent_pid == os.getpid() or wintypes is None or not hasattr(ctypes, "windll"):
+        return
+    synchronize = 0x00100000
+    handle = ctypes.windll.kernel32.OpenProcess(synchronize, False, int(parent_pid))
+    if not handle:
+        return
+    try:
+        ctypes.windll.kernel32.WaitForSingleObject(wintypes.HANDLE(handle), 0xFFFFFFFF)
+    finally:
+        try:
+            ctypes.windll.kernel32.CloseHandle(wintypes.HANDLE(handle))
+        except Exception:
+            pass
+    engine.cancel()
+
+
+def launch_rollback_to_restore_point(sequence: int) -> bool:
+    """이번 수리가 만든 복원 지점만 확인하고, 맞으면 그 지점으로 되돌립니다."""
+    if not isinstance(sequence, int) or isinstance(sequence, bool) or sequence <= 0:
+        return False
+    script = (
+        "$rp = Get-ComputerRestorePoint | "
+        f"Where-Object {{ $_.SequenceNumber -eq {sequence} -and $_.Description -eq '{RESTORE_POINT_DESCRIPTION}' }}; "
+        "if (-not $rp) { exit 3 }; "
+        f"Restore-Computer -RestorePoint {sequence} -Confirm:$false"
+    )
+    if is_admin():
+        try:
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                startupinfo=SoftwareRepairEngine._hidden_startupinfo(),
+            )
+            return True
+        except OSError:
+            return False
+    launched, _handle = _launch_elevated_process(
+        "powershell.exe",
+        f'-NoProfile -NonInteractive -Command "{script}"',
+        str(get_base_dir()),
+        show_cmd=0,
+    )
+    return launched
+
+
 def _close_process_handle(h_process: Optional[int]) -> None:
     if not h_process or not hasattr(ctypes, "windll"):
         return
@@ -311,6 +388,7 @@ def run_elevated_task_isolated(
     cancel_event: Optional[threading.Event] = None,
     idle_timeout_sec: int = 900,
     max_total_sec: int = 3600,
+    on_session_started: Optional[Callable[[Path], None]] = None,
 ) -> bool:
     """
     메인 프로세스 전체를 승격하지 않고, 화이트리스트에 등록된 단일 수리 작업만
@@ -329,6 +407,8 @@ def run_elevated_task_isolated(
     log_path = Path(tmp_name)
     done_marker = log_path.with_suffix(".done")
     cancel_marker = log_path.with_suffix(".cancel")
+    if on_session_started:
+        on_session_started(cancel_marker)
     h_process: Optional[int] = None
 
     read_state: Dict[str, Any] = {
@@ -433,6 +513,22 @@ class SoftwareRepairEngine:
             try:
                 proc.terminate()
             except OSError:
+                pass
+        self._restart_update_services()
+
+    @staticmethod
+    def _restart_update_services() -> None:
+        """캐시 정리 도중 끊겨도 Windows 업데이트 서비스는 다시 켜 둡니다."""
+        startupinfo = SoftwareRepairEngine._hidden_startupinfo()
+        for svc in ("wuauserv", "bits"):
+            try:
+                subprocess.run(
+                    ["net", "start", svc],
+                    capture_output=True,
+                    timeout=15,
+                    startupinfo=startupinfo,
+                )
+            except Exception:
                 pass
 
     @staticmethod
@@ -569,8 +665,12 @@ class SoftwareRepairEngine:
                     "-Command",
                     (
                         "Checkpoint-Computer "
-                        "-Description 'PC꺼짐해결사_수리전_자동복원지점' "
-                        "-RestorePointType MODIFY_SETTINGS -ErrorAction Stop"
+                        f"-Description '{RESTORE_POINT_DESCRIPTION}' "
+                        "-RestorePointType MODIFY_SETTINGS -ErrorAction Stop; "
+                        "$rp = Get-ComputerRestorePoint | "
+                        f"Where-Object {{ $_.Description -eq '{RESTORE_POINT_DESCRIPTION}' }} | "
+                        "Sort-Object SequenceNumber -Descending | Select-Object -First 1; "
+                        "if ($rp) { Write-Output ('@@RESTOREPOINT|' + $rp.SequenceNumber) }"
                     ),
                 ],
                 capture_output=True,
@@ -583,6 +683,9 @@ class SoftwareRepairEngine:
             if res.returncode == 0:
                 if log_callback:
                     log_callback("✔ 시스템 복원 지점 생성이 완료되었습니다.")
+                    marker = parse_restore_point_marker(res.stdout or "")
+                    if marker:
+                        log_callback(f"{RESTORE_POINT_MARK}{marker}")
                 return True
             if log_callback:
                 log_callback("⚠ 복원 지점 생성 건너뜀 (시스템 보호 기능이 꺼져 있거나 최근 24시간 내 이미 생성됨)")

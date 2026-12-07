@@ -32,6 +32,8 @@ class ShutDownDoctorApp(ctk.CTk):
         self.minsize(980, 700)
 
         self.controller = AppController()
+        self._shutting_down = False
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.fonts: Dict[str, ctk.CTkFont] = {
             name: ctk.CTkFont(family=fam, size=size, weight=weight)
             for name, (fam, size, weight) in FONTS.items()
@@ -148,12 +150,122 @@ class ShutDownDoctorApp(ctk.CTk):
             tab_repair,
             self.fonts,
             self.controller,
-            schedule_ui=lambda fn: self.after(0, fn),
+            schedule_ui=self._schedule_ui,
             on_rescan_needed=self._on_after_repair,
         )
         self.hardware_tab = HardwareTab(tab_hw, self.fonts, self.controller)
         self.history_tab = HistoryTab(tab_history, self.fonts, self.controller)
         self.export_tab = ExportTab(tab_export, self.fonts, self.controller, copy_to_clipboard=self._copy_text)
+
+    def _schedule_ui(self, fn):
+        if self._shutting_down:
+            return
+        try:
+            self.after(0, fn)
+        except Exception:
+            return
+
+    def _on_close(self):
+        if not self.controller.is_repair_busy:
+            self._shutting_down = True
+            self.destroy()
+            return
+        choice = self._ask_repair_exit()
+        if choice == "stay":
+            return
+        self._shutting_down = True
+        self.controller.closing_for_shutdown = True
+        if choice == "rollback":
+            started = self.controller.rollback_repair_and_reboot()
+            if not started:
+                self._shutting_down = False
+                messagebox.showerror(
+                    "복원을 시작하지 못했습니다",
+                    "복원 지점을 확인하지 못해 되돌리기를 시작하지 못했습니다.\n수리는 이미 중단된 상태입니다. 창은 그대로 둡니다.",
+                )
+                self.controller.closing_for_shutdown = False
+                return
+        else:
+            self.controller.stop_repair_for_shutdown()
+        self.destroy()
+
+    def _ask_repair_exit(self) -> str:
+        """종료 선택. 'stay' | 'stop' | 'rollback'."""
+        risky = self.controller.repair_interrupt_is_risky
+        can_rollback = self.controller.restore_point_sequence is not None
+        dialog = ctk.CTkToplevel(self)
+        dialog.title("자동 수리 중단")
+        dialog.geometry("520x280")
+        dialog.resizable(False, False)
+        dialog.transient(self)
+        dialog.grab_set()
+        choice = {"value": "stay"}
+
+        ctk.CTkLabel(
+            dialog,
+            text="자동 수리가 아직 실행 중입니다.",
+            font=self.fonts["header"],
+            text_color=COLORS["text_primary"],
+        ).pack(anchor="w", padx=20, pady=(18, 6))
+
+        body = (
+            "지금 창을 닫으면 수리는 중간에 멈추고, 백그라운드에서 계속 돌지 않습니다."
+        )
+        if risky and can_rollback:
+            body += (
+                "\n\n지금 단계는 중간에 끊기면 Windows 구성 요소, 시스템 파일, "
+                "업데이트 서비스 또는 네트워크 설정이 중간 상태로 남을 수 있습니다. "
+                "이번 수리 전에 만든 복원 지점으로 되돌릴 수 있습니다. "
+                "되돌리기를 선택하면 Windows가 다시 시작됩니다."
+            )
+        elif risky:
+            body += (
+                "\n\n지금 단계는 중간에 끊기면 시스템 상태가 중간에서 멈출 수 있습니다. "
+                "이번 수리에서 복원 지점을 만들지 못해 자동으로 되돌리지는 못합니다."
+            )
+        ctk.CTkLabel(
+            dialog,
+            text=body,
+            font=self.fonts["normal"],
+            text_color=COLORS["text_secondary"],
+            wraplength=480,
+            justify="left",
+        ).pack(anchor="w", padx=20, pady=(0, 12))
+
+        row = ctk.CTkFrame(dialog, fg_color="transparent")
+        row.pack(fill="x", padx=20, pady=(4, 16))
+
+        def _choose(value: str):
+            choice["value"] = value
+            dialog.grab_release()
+            dialog.destroy()
+
+        ctk.CTkButton(
+            row,
+            text="창 유지",
+            fg_color=COLORS["secondary"],
+            hover_color=COLORS["secondary_hover"],
+            command=lambda: _choose("stay"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            row,
+            text="중단하고 종료",
+            fg_color=COLORS["danger"],
+            hover_color=COLORS["danger_hover"],
+            command=lambda: _choose("stop"),
+        ).pack(side="left", padx=(0, 8))
+        if risky and can_rollback:
+            ctk.CTkButton(
+                row,
+                text="복원 후 종료",
+                fg_color=COLORS["warning_dark"],
+                hover_color=COLORS["warning"],
+                command=lambda: _choose("rollback"),
+            ).pack(side="left")
+
+        dialog.protocol("WM_DELETE_WINDOW", lambda: _choose("stay"))
+        self.wait_window(dialog)
+        return choice["value"]
 
     def _copy_text(self, text: str):
         self.clipboard_clear()

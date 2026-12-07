@@ -194,6 +194,8 @@ class RepairTab:
             set_readonly_text(self.txt_repair_log, "")
 
         def _on_done(success: bool):
+            if getattr(self.controller, "closing_for_shutdown", False):
+                return
             self._set_controls_enabled(True)
             if success:
                 self.on_rescan_needed()

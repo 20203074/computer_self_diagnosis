@@ -22,9 +22,13 @@ from core.hardware_advisor import (
 )
 from core.repair_engine import (
     ALLOWED_REPAIR_TASKS,
+    RISKY_TASK_IDS,
     SoftwareRepairEngine,
     get_task_command_preview,
+    interrupt_risk_from_status,
     is_admin,
+    launch_rollback_to_restore_point,
+    parse_restore_point_marker,
     run_elevated_task_isolated,
 )
 from core.report_generator import ReportGenerator
@@ -46,6 +50,10 @@ class AppController:
         self._busy_lock = threading.Lock()
         self._repair_busy = False
         self._cancel_event = threading.Event()
+        self._cancel_file: Optional[Path] = None
+        self._restore_point_seq: Optional[int] = None
+        self._repair_risky = False
+        self.closing_for_shutdown = False
         self.use_online_symbols: bool = True
 
         self._refresh_hardware_menu_maps()
@@ -201,33 +209,51 @@ class AppController:
 
         title = ALLOWED_REPAIR_TASKS[task_id]["title"]
         self._cancel_event.clear()
+        self._cancel_file = None
+        self._restore_point_seq = None
+        self._repair_risky = task_id in RISKY_TASK_IDS
         self.repair_engine.reset_cancel()
+
+        def _observe(text: str) -> None:
+            seq = parse_restore_point_marker(text)
+            if seq:
+                self._restore_point_seq = seq
+            if interrupt_risk_from_status(text):
+                self._repair_risky = True
+
+        def _log(msg: str) -> None:
+            _observe(msg)
+            log_callback(msg)
+
+        def _progress(ratio: float, status: str) -> None:
+            _observe(status)
+            if progress_callback:
+                progress_callback(ratio, status)
 
         def _worker():
             success = False
             try:
-                if progress_callback:
-                    progress_callback(0.05, f"[{title}] 실행 중...")
-                log_callback(f"\n▶ [{title}] 작업을 시작합니다...")
+                _progress(0.05, f"[{title}] 실행 중...")
+                _log(f"\n▶ [{title}] 작업을 시작합니다...")
 
                 if is_admin():
                     success = self.repair_engine.execute_task_sync(
                         task_id,
-                        log_callback=log_callback,
-                        progress_callback=progress_callback,
+                        log_callback=_log,
+                        progress_callback=_progress,
                     )
                 else:
-                    log_callback("🛡️ 보안 모드: 메인 앱은 일반 권한을 유지하고, 지정된 수리 작업만 단발성 승격 워커로 실행합니다.")
+                    _log("🛡️ 보안 모드: 메인 앱은 일반 권한을 유지하고, 지정된 수리 작업만 단발성 승격 워커로 실행합니다.")
                     success = run_elevated_task_isolated(
                         task_id,
-                        log_callback=log_callback,
-                        progress_callback=progress_callback,
+                        log_callback=_log,
+                        progress_callback=_progress,
                         cancel_event=self._cancel_event,
+                        on_session_started=self._remember_cancel_file,
                     )
 
-                if progress_callback:
-                    progress_callback(1.0 if success else 0.0, "✔ 작업 완료" if success else "⚠ 작업 중단 또는 실패")
-                log_callback(
+                _progress(1.0 if success else 0.0, "✔ 작업 완료" if success else "⚠ 작업 중단 또는 실패")
+                _log(
                     f"✔ [{title}] 작업이 완료되었습니다."
                     if success
                     else f"⚠ [{title}] 작업이 취소되었거나 일부 실패했습니다."
@@ -249,9 +275,46 @@ class AppController:
         threading.Thread(target=_worker, daemon=True).start()
         return True
 
-    def cancel_repair(self) -> None:
+    def _remember_cancel_file(self, cancel_file: Path) -> None:
+        self._cancel_file = cancel_file
+
+    @property
+    def repair_interrupt_is_risky(self) -> bool:
+        return self._repair_risky
+
+    @property
+    def restore_point_sequence(self) -> Optional[int]:
+        return self._restore_point_seq
+
+    def note_repair_output(self, text: str) -> None:
+        """테스트와 로그 관찰이 같은 경로로 위험 단계와 복원 지점 번호를 기록합니다."""
+        seq = parse_restore_point_marker(text)
+        if seq:
+            self._restore_point_seq = seq
+        if interrupt_risk_from_status(text):
+            self._repair_risky = True
+
+    def stop_repair_for_shutdown(self) -> None:
+        """창이 닫힐 때 수리 자식 프로세스가 남지 않도록 중단 신호를 보냅니다."""
         self._cancel_event.set()
         self.repair_engine.cancel()
+        cancel_file = self._cancel_file
+        if cancel_file is not None:
+            try:
+                cancel_file.write_text("CANCEL", encoding="utf-8")
+            except OSError:
+                pass
+
+    def rollback_repair_and_reboot(self) -> bool:
+        """이번 수리가 만든 복원 지점으로 되돌립니다. 확인되면 Windows가 다시 시작됩니다."""
+        seq = self._restore_point_seq
+        if seq is None:
+            return False
+        self.stop_repair_for_shutdown()
+        return launch_rollback_to_restore_point(seq)
+
+    def cancel_repair(self) -> None:
+        self.stop_repair_for_shutdown()
 
     def schedule_memory_diagnostic(self, log_callback: Callable[[str], None]) -> bool:
         return self.repair_engine.schedule_memory_diagnostic(log_callback=log_callback)

@@ -8,6 +8,7 @@ import argparse
 import os
 from pathlib import Path
 import sys
+import threading
 from typing import Optional
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,6 +20,7 @@ from core.repair_engine import (
     SoftwareRepairEngine,
     format_progress_line,
     is_admin,
+    watch_parent_and_cancel,
 )
 from core.report_generator import ReportGenerator
 from core.rules_sync import RulesSyncManager
@@ -107,7 +109,7 @@ def run_cli_diagnosis(
         print(f"🌐 HTML 보고서 저장 완료: {export_html}")
 
 
-def run_isolated_task_worker(task_id: str, log_file: Optional[str]) -> int:
+def run_isolated_task_worker(task_id: str, log_file: Optional[str], parent_pid: Optional[int] = None) -> int:
     """단발성 승격 워커: 화이트리스트에 등록된 단일 수리 작업만 실행하고 종료합니다."""
     if task_id not in ALLOWED_REPAIR_TASKS:
         print(f"❌ 허용되지 않은 작업 ID입니다: {task_id}")
@@ -143,6 +145,12 @@ def run_isolated_task_worker(task_id: str, log_file: Optional[str]) -> int:
         return 1
 
     engine = SoftwareRepairEngine(cancel_file=cancel_marker)
+    if parent_pid:
+        threading.Thread(
+            target=watch_parent_and_cancel,
+            args=(parent_pid, engine),
+            daemon=True,
+        ).start()
     ok = False
     try:
         ok = engine.execute_task_sync(task_id, log_callback=_log, progress_callback=_progress)
@@ -162,6 +170,7 @@ def main():
     parser.add_argument("--repair", action="store_true", help="소프트웨어 자동 수리 실행 (CLI 모드)")
     parser.add_argument("--run-task", type=str, default=None, help="화이트리스트 단일 수리 작업 실행 (내부 승격 워커용)")
     parser.add_argument("--log-file", type=str, default=None, help="워커 실행 로그 출력 파일 경로")
+    parser.add_argument("--parent-pid", type=int, default=None, help="창 프로세스가 끝나면 수리를 멈추기 위한 부모 PID")
     parser.add_argument("--export-txt", type=str, default=None, help="진단 결과 텍스트 파일 저장 경로")
     parser.add_argument("--export-html", type=str, default=None, help="진단 결과 HTML 파일 저장 경로")
 
@@ -173,7 +182,7 @@ def main():
         sys.exit(0 if sync_res.get("ok") else 1)
 
     if args.run_task:
-        sys.exit(run_isolated_task_worker(args.run_task, args.log_file))
+        sys.exit(run_isolated_task_worker(args.run_task, args.log_file, args.parent_pid))
 
     if args.repair:
         sys.exit(run_isolated_task_worker("full_repair", None))

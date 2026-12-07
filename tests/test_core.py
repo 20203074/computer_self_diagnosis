@@ -39,6 +39,8 @@ from core.repair_engine import (
     SoftwareRepairEngine,
     _drain_log_file,
     build_elevated_worker_launch_spec,
+    interrupt_risk_from_status,
+    parse_restore_point_marker,
     filter_progress_spam,
     format_progress_line,
     get_task_command_preview,
@@ -644,6 +646,28 @@ class TestJsonDataAndSecurity(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn(["net", "start", "wuauserv"], calls)
             self.assertIn(["net", "start", "bits"], calls)
+
+    def test_close_during_repair_stops_and_offers_restore_point_only_when_risky(self):
+        """종료 중단 신호와, 위험한 단계에서만 복원 지점 번호를 기억하는지 확인합니다."""
+        _exe, params, _cwd = build_elevated_worker_launch_spec("sfc", Path("worker.log"))
+        self.assertIn("--parent-pid", params)
+        self.assertIsNone(parse_restore_point_marker("일반 로그"))
+        self.assertEqual(parse_restore_point_marker("@@RESTOREPOINT|42"), 42)
+        self.assertFalse(interrupt_risk_from_status("2/6 빠른 시작 켜기 최적화 중..."))
+        self.assertTrue(interrupt_risk_from_status("4/6 손상된 시스템 파일 복구 (SFC) 중..."))
+        self.assertTrue(interrupt_risk_from_status("DISM /RestoreHealth"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            ctrl = AppController(history_dir=Path(tmpdir))
+            cancel_flag = Path(tmpdir) / "worker.cancel"
+            ctrl._cancel_file = cancel_flag
+            ctrl.note_repair_output("@@RESTOREPOINT|42")
+            ctrl.note_repair_output("4/6 손상된 시스템 파일 복구 (SFC) 중...")
+            self.assertEqual(ctrl.restore_point_sequence, 42)
+            self.assertTrue(ctrl.repair_interrupt_is_risky)
+            ctrl.stop_repair_for_shutdown()
+            self.assertEqual(cancel_flag.read_text(encoding="utf-8"), "CANCEL")
+            self.assertTrue(ctrl._cancel_event.is_set())
 
     def test_repair_engine_cancel_file_and_reset_cancel(self):
         with tempfile.TemporaryDirectory() as tmpdir:
